@@ -4335,6 +4335,7 @@ const ICONOS_LUCIDE = {"inbox": "<polyline points=\"22 12 16 12 14 15 10 15 8 12
 // Íconos Lucide (ISC) en línea: ya no hay que cargar ninguna librería externa.
 // Íconos extra (Lucide, ISC) para el borrador automático y la clave de la API.
 ICONOS_LUCIDE['sparkles'] = '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" /> <path d="M20 3v4" /> <path d="M22 5h-4" /> <path d="M4 17v2" /> <path d="M5 18H3" />';
+ICONOS_LUCIDE['shield'] = '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />';
 ICONOS_LUCIDE['corner-down-left'] = '<polyline points="9 10 4 15 9 20" /> <path d="M20 4v7a4 4 0 0 1-4 4H4" />';
 ICONOS_LUCIDE['key-round'] = '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" /> <circle cx="16.5" cy="7.5" r=".5" fill="currentColor" />';
 function iconoLucide(nombre, cls) {
@@ -6517,6 +6518,38 @@ async function activarApiAuto(activa) {
   if (!activa && !confirm('¿Desactivar la clave? La automatización deja de funcionar hasta que la actives de nuevo.')) return;
   try { await api('PUT', '/api/config/api-automatizacion/activa', { activa }); await cargarApiAuto(); } catch (e) { showToast(e.message); }
 }
+async function guardarPermisosApiAuto(cambio) {
+  try { await api('PUT', '/api/config/api-automatizacion/permisos', cambio); } catch (e) { showToast(e.message); }
+  await cargarApiAuto();
+}
+function cambiarAutorApiAuto() { state.apiAutoEditandoAutor = !state.apiAutoEditandoAutor; render(); }
+function elegirAutorApiAuto(id) { state.apiAutoEditandoAutor = false; guardarPermisosApiAuto({ usuarioId: id || null }); }
+function alternarEnviosApiAuto() {
+  const d = state.apiAuto; if (!d || !d.usuarioId) return;
+  if (!d.envios && !confirm('¿Encender los envíos a clientes? La automatización va a poder mandar correos reales a clientes (solo el texto de un borrador revisado) y pasar tickets a "Esperando al Cliente". Podés apagarlo cuando quieras.')) return;
+  guardarPermisosApiAuto({ envios: !d.envios });
+}
+function renderPermisosApiAuto(d) {
+  const u = d.usuarioId ? (cache.usuarios || []).find(x => String(x.id) === String(d.usuarioId)) : null;
+  const editando = state.apiAutoEditandoAutor || !u;
+  const opciones = (cache.usuarios || []).map(x => `<option value="${escapeHtml(String(x.id))}" ${u && String(x.id) === String(u.id) ? 'selected' : ''}>${escapeHtml(`${x.nombre} ${x.apellido}`.trim())}</option>`).join('');
+  const puedeEnvios = !!u;
+  return `<div class="api-perm">
+    <div class="api-perm-tit">${iconoLucide('shield')}Permisos de la clave</div>
+    <div class="api-perm-row">
+      <div class="api-perm-izq"><span class="api-av${u ? '' : ' api-av-none'}">${u ? escapeHtml(initials(u.nombre, u.apellido)) : '?'}</span>
+        <div><b>Actúa como</b><span class="hint-text">${u ? escapeHtml(`${u.nombre} ${u.apellido}`.trim()) : 'Sin elegir: es el autor de lo que envíe la API'}</span></div></div>
+      ${u ? `<button type="button" class="btn btn-ghost" onclick="cambiarAutorApiAuto()">${state.apiAutoEditandoAutor ? 'Cancelar' : 'Cambiar'}</button>` : ''}
+    </div>
+    ${editando ? `<select class="api-perm-sel" onchange="elegirAutorApiAuto(this.value)"><option value="">Elegí un usuario…</option>${opciones}</select>` : ''}
+    <div class="api-perm-row">
+      <div class="api-perm-izq"><span class="api-perm-ico">${iconoLucide('send')}</span>
+        <div><b>Envíos a clientes</b><span class="hint-text">${!puedeEnvios ? 'Primero elegí con qué usuario actúa la clave.' : d.envios ? 'Encendido' : 'Apagado: la API no puede enviar respuestas ni pasar a "Esperando al Cliente".'}</span></div></div>
+      <button type="button" class="sw sm${d.envios ? ' on' : ''}" role="switch" aria-checked="${d.envios ? 'true' : 'false'}" aria-label="Envíos a clientes" ${puedeEnvios ? '' : 'disabled'} onclick="alternarEnviosApiAuto()"></button>
+    </div>
+    ${d.envios ? `<div class="api-perm-aviso">${iconoLucide('triangle-alert')}<span>Encendido: la automatización puede mandar correos reales a clientes (solo el texto del borrador revisado). Apagalo para frenar todo al instante.</span></div>` : ''}
+  </div>`;
+}
 function copiarClaveApiAuto() {
   const k = state.apiAutoClaveNueva; if (!k) return;
   if (navigator.clipboard) navigator.clipboard.writeText(k).then(() => showToast('Clave copiada.'), () => showToast('No se pudo copiar: seleccionala y copiala a mano.'));
@@ -6541,7 +6574,8 @@ function renderTarjetaApiAuto() {
         <button type="button" class="btn btn-primary" onclick="generarClaveApiAuto()">${iconoLucide('key-round')}${d.tieneClave ? 'Generar clave nueva' : 'Generar clave'}</button>
         ${d.tieneClave ? (d.activa ? `<button type="button" class="btn btn-danger" onclick="activarApiAuto(false)">Desactivar</button>` : `<button type="button" class="btn btn-ghost" onclick="activarApiAuto(true)">Activar</button>`) : ''}
       </div>
-      <div class="hint-text" style="margin-top:12px;">Esta clave solo sirve para la automatización: leer tickets activos, guardar borradores de respuesta (que nunca se envían solos) y cambiar categoría, estado (Abierto / En progreso) y técnico sin avisar al cliente. No abre el sistema.</div>
+      ${d.tieneClave ? renderPermisosApiAuto(d) : ''}
+      <div class="hint-text" style="margin-top:12px;">Esta clave solo sirve para la automatización: leer tickets activos, guardar borradores de respuesta y cambiar categoría, estado y técnico. Con "Envíos a clientes" apagado nunca le escribe al cliente. No abre el sistema.</div>
       ${d.log && d.log.length ? `<div style="font-weight:600;font-size:13.5px;margin:16px 0 8px;padding-top:12px;border-top:1px dashed var(--line-strong);">Últimos usos</div>
         <div class="api-log">${d.log.map(l => `<div><span>${fmtDateTime(l.fecha)}</span><span>${escapeHtml(l.metodo)} ${escapeHtml(l.ruta)}${l.ticket ? ' · ' + escapeHtml(l.ticket) : ''}</span><b class="${l.codigo >= 400 ? 'err' : ''}">${l.codigo}</b></div>`).join('')}</div>` : ''}`;
   }

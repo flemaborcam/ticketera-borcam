@@ -779,6 +779,18 @@ pool.query('alter table configuracion add column if not exists api_auto_key_hash
 pool.query('alter table configuracion add column if not exists api_auto_activa boolean not null default false').catch(e => console.error('No se pudo migrar api_auto_activa:', e.message));
 pool.query('alter table configuracion add column if not exists api_auto_creada timestamptz').catch(e => console.error('No se pudo migrar api_auto_creada:', e.message));
 pool.query('alter table configuracion add column if not exists api_auto_ultimo_uso timestamptz').catch(e => console.error('No se pudo migrar api_auto_ultimo_uso:', e.message));
+// Permisos de la clave: con qué usuario actúa (autor de lo que envía) y un interruptor para permitir que
+// la API mande correos a clientes. Arranca APAGADO: nada sale por API hasta que un superadmin lo enciende.
+pool.query('alter table configuracion add column if not exists api_auto_usuario_id uuid references usuarios(id) on delete set null').catch(e => console.error('No se pudo migrar api_auto_usuario_id:', e.message));
+pool.query('alter table configuracion add column if not exists api_auto_envios boolean not null default false').catch(e => console.error('No se pudo migrar api_auto_envios:', e.message));
+// Claves de idempotencia de POST /enviar: si llega el mismo pedido dos veces, la segunda no reenvía el correo.
+pool.query(`create table if not exists api_automatizacion_idempotencia (
+  clave text primary key,
+  ticket_numero text not null,
+  huella text not null,
+  respuesta jsonb,
+  creado timestamptz not null default now()
+)`).catch(e => console.error('No se pudo migrar api_automatizacion_idempotencia:', e.message));
 pool.query(`create table if not exists api_automatizacion_log (
   id bigserial primary key,
   fecha timestamptz not null default now(),
@@ -991,11 +1003,15 @@ async function notificarReaperturaTicket(ticketId) {
   await enviarEmailReal({ to: ctx.remitente_email, cc: ctx.ccs, subject: `[${ctx.numero}] ${ctx.asunto}`, text: mensaje, esAutomatico: true, ticketId });
 }
 // Aplica un cambio de estado y, si corresponde, dispara el correo automático de "Esperando al Cliente"
-async function aplicarCambioEstado(ticketId, nuevoEstado) {
+// Devuelve true solo si salió el correo automático de "Esperando al Cliente" (la API lo informa).
+// Con { sinAviso: true } cambia el estado pero NO manda ese aviso (lo usa la API al enviar una respuesta real,
+// para que el cliente no reciba dos correos seguidos).
+async function aplicarCambioEstado(ticketId, nuevoEstado, opciones) {
   const t = (await pool.query('select estado, remitente_email from tickets where id=$1', [ticketId])).rows[0];
-  if (!t) return;
+  if (!t) return false;
+  let avisoEnviado = false;
   await pool.query('update tickets set estado=$1, actualizado=now() where id=$2', [nuevoEstado, ticketId]);
-  if (nuevoEstado === 'Esperando al Cliente' && t.estado !== 'Esperando al Cliente') {
+  if (nuevoEstado === 'Esperando al Cliente' && t.estado !== 'Esperando al Cliente' && !(opciones && opciones.sinAviso)) {
     const ccs = await collectTicketCCs(ticketId);
     const destinatarios = [t.remitente_email, ...ccs];
     const cuerpo = 'El técnico ha respondido su consulta, estamos aguardando su respuesta para seguir con la gestión.';
@@ -1005,7 +1021,7 @@ async function aplicarCambioEstado(ticketId, nuevoEstado) {
       [ticketId, cuerpo, destinatarios]
     );
     const ctx = await contextoTicket(ticketId);
-    await enviarEmailReal({ to: t.remitente_email, cc: ccs, subject: `[${ctx.numero}] ${ctx.asunto}`, text: cuerpo, esAutomatico: true, ticketId });
+    avisoEnviado = !!(await enviarEmailReal({ to: t.remitente_email, cc: ccs, subject: `[${ctx.numero}] ${ctx.asunto}`, text: cuerpo, esAutomatico: true, ticketId }));
   }
   if (nuevoEstado === 'Resuelto' && t.estado !== 'Resuelto') {
     await enviarEncuestaSatisfaccion(ticketId).catch(e => console.error('Error enviando encuesta de satisfacción:', e.message));
@@ -1023,6 +1039,7 @@ async function aplicarCambioEstado(ticketId, nuevoEstado) {
     const ctx = await contextoTicket(ticketId);
     await enviarEmailReal({ to: t.remitente_email, cc: ccs, subject: `[${ctx.numero}] ${ctx.asunto}`, text: cuerpo, esAutomatico: true, ticketId });
   }
+  return avisoEnviado;
 }
 // Al resolver un ticket, se manda un correo aparte con dos enlaces (Sí / No) para que el cliente
 // confirme si quedó conforme. Cada vez se genera un token nuevo, así una respuesta vieja no cuenta dos veces.
@@ -1339,11 +1356,16 @@ app.patch('/api/tickets/:id', requireStaff, async (req, res) => {
   ok(res, ticket);
 });
 /* ---------------- API de automatización ----------------
-   Clave propia (no es un usuario del sistema ni abre la web). Solo permite: leer tickets activos, guardar
-   un borrador de respuesta (NUNCA se envía solo, no existe ninguna ruta de envío) y cambiar categoría,
-   estado (solo Abierto / En progreso) y técnico SIN mandar ningún correo ni aviso al cliente.
+   Clave propia (no es un usuario del sistema ni abre la web). Permite: leer tickets activos, guardar un borrador
+   de respuesta y cambiar categoría, estado (Abierto / En progreso / Esperando al Cliente) y técnico.
+   Abierto / En progreso / categoría / técnico NO mandan ningún correo. Dos cosas SÍ le escriben al cliente y por eso
+   solo funcionan con el interruptor "Envíos a clientes" encendido (Configuración → API, apagado por defecto):
+   POST .../enviar (manda el borrador guardado, solo si su fecha coincide con la que el asistente revisó) y
+   pasar a "Esperando al Cliente" (aviso automático). Resuelto / Cerrado no se pueden poner por API.
    La clave se guarda cifrada (hash) y se puede desactivar o regenerar desde Configuración → API. */
-const API_AUTO_ESTADOS_PERMITIDOS = ['Abierto', 'En progreso'];
+const API_AUTO_ESTADOS_PERMITIDOS = ['Abierto', 'En progreso', 'Esperando al Cliente'];
+const API_AUTO_ESTADOS_ENVIO = ['Esperando al Cliente', 'En progreso']; // valores admitidos en "estado_despues"
+const API_AUTO_MSG_ENVIOS_APAGADO = 'Los envíos a clientes por API están apagados. Un superadmin puede encenderlos en Configuración → API.';
 const API_AUTO_MAX_POR_MINUTO = 120;
 const API_AUTO_MAX_BORRADOR = 20000;
 const apiAutoVentana = { inicio: 0, cuenta: 0 };
@@ -1400,15 +1422,34 @@ async function apiAutoTicketPorNumero(numero) {
 app.get('/api/automatizacion/opciones', requireApiAutomatizacion, async (req, res) => {
   const tecnicos = (await pool.query(`select id, nombre, apellido, cargo from usuarios order by nombre, apellido`)).rows
     .map(u => ({ id: u.id, nombre: `${u.nombre} ${u.apellido}`.trim(), cargo: u.cargo }));
-  ok(res, { categorias: CATEGORIAS, estados_permitidos: API_AUTO_ESTADOS_PERMITIDOS, tecnicos });
+  const cfg = await getConfig();
+  ok(res, { categorias: CATEGORIAS, estados_permitidos: API_AUTO_ESTADOS_PERMITIDOS, tecnicos,
+    envios_habilitados: !!cfg.api_auto_envios, actua_como: cfg.api_auto_usuario_id || null });
 });
 app.get('/api/automatizacion/tickets', requireApiAutomatizacion, async (req, res) => {
   const estado = req.query.estado ? String(req.query.estado) : null;
   if (estado && !ESTADOS.includes(estado)) return bad(res, 'Estado inválido.');
   const params = [];
-  let filtro = `where t.estado not in ('Resuelto','Cerrado')`;
-  if (estado) { params.push(estado); filtro = `where t.estado = $1 and t.estado not in ('Resuelto','Cerrado')`; }
-  const rows = (await pool.query(SQL_API_AUTO_TICKET + ' ' + filtro + ' order by t.actualizado desc limit 500', params)).rows;
+  const cond = [`t.estado not in ('Resuelto','Cerrado')`];
+  if (estado) { params.push(estado); cond.push(`t.estado = $${params.length}`); }
+  if (req.query.tecnico !== undefined && String(req.query.tecnico).trim() !== '') {
+    const v = String(req.query.tecnico).trim();
+    if (v === 'sin_asignar') cond.push('t.asignado_a is null');
+    else {
+      const esUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+      const u = esUuid
+        ? (await pool.query('select id from usuarios where id=$1', [v])).rows[0]
+        : v.includes('@') ? (await pool.query('select id from usuarios where lower(email)=lower($1)', [v])).rows[0] : null;
+      if (!u) return bad(res, 'Técnico no encontrado. Usá el "id" de /api/automatizacion/opciones, su correo, o "sin_asignar".');
+      params.push(u.id); cond.push(`t.asignado_a = $${params.length}`);
+    }
+  }
+  if (req.query.tiene_borrador !== undefined) {
+    const v = String(req.query.tiene_borrador).toLowerCase();
+    if (!['true', 'false'].includes(v)) return bad(res, '"tiene_borrador" debe ser true o false.');
+    cond.push(v === 'true' ? 'exists (select 1 from tickets_borradores b where b.ticket_id = t.id)' : 'not exists (select 1 from tickets_borradores b where b.ticket_id = t.id)');
+  }
+  const rows = (await pool.query(SQL_API_AUTO_TICKET + ' where ' + cond.join(' and ') + ' order by t.actualizado desc limit 500', params)).rows;
   ok(res, { total: rows.length, tickets: rows.map(apiAutoResumenTicket) });
 });
 app.get('/api/automatizacion/tickets/:numero', requireApiAutomatizacion, async (req, res) => {
@@ -1436,6 +1477,92 @@ app.put('/api/automatizacion/tickets/:numero/borrador', requireApiAutomatizacion
      on conflict (ticket_id) do update set cuerpo = excluded.cuerpo, creado = now()`, [t.id, cuerpo]);
   ok(res, { ok: true, numero: t.numero, guardado: true, enviado: false });
 });
+// Envía al cliente el borrador guardado en el ticket (igual que "Enviar respuesta" → "Responder como agente").
+// Seguridad: solo con el interruptor de envíos encendido, solo si la fecha del borrador coincide con la que el
+// asistente revisó, y con clave de idempotencia opcional para que un reintento no mande el correo dos veces.
+const API_AUTO_IDEM_HORAS = 24;
+app.post('/api/automatizacion/tickets/:numero/enviar', requireApiAutomatizacion, async (req, res) => {
+  const cfg = await getConfig();
+  if (!cfg.api_auto_envios) return bad(res, API_AUTO_MSG_ENVIOS_APAGADO, 403);
+  const t = await apiAutoTicketPorNumero(req.params.numero);
+  if (!t) return bad(res, 'Ticket no encontrado.', 404);
+  const body = req.body || {};
+  if (typeof body.borrador_creado !== 'string' || !body.borrador_creado.trim()) return bad(res, 'Falta "borrador_creado" (la fecha "creado" del borrador, tal como la devuelve GET /tickets/{numero}).');
+  const fechaPedida = Date.parse(body.borrador_creado);
+  if (Number.isNaN(fechaPedida)) return bad(res, '"borrador_creado" no es una fecha válida.');
+  const estadoDespues = body.estado_despues === undefined || body.estado_despues === null ? null : String(body.estado_despues);
+  if (estadoDespues !== null && !API_AUTO_ESTADOS_ENVIO.includes(estadoDespues)) return bad(res, `"estado_despues" solo admite: ${API_AUTO_ESTADOS_ENVIO.join(' o ')}.`);
+  if (body.incluir_firma !== undefined && typeof body.incluir_firma !== 'boolean') return bad(res, '"incluir_firma" debe ser true o false.');
+  const incluirFirma = body.incluir_firma === true;
+  const claveIdem = String(req.headers['idempotency-key'] || '').trim().slice(0, 200) || null;
+  const huella = crypto.createHash('sha256').update(JSON.stringify([req.params.numero, fechaPedida, estadoDespues, incluirFirma])).digest('hex');
+
+  let idemReservada = false, exito = false;
+  const client = await pool.connect();
+  let bloqueado = false;
+  try {
+    if (claveIdem) {
+      await pool.query(`delete from api_automatizacion_idempotencia where creado < now() - ($1 || ' hours')::interval`, [String(API_AUTO_IDEM_HORAS)]);
+      const previa = (await pool.query('select ticket_numero, huella, respuesta from api_automatizacion_idempotencia where clave=$1', [claveIdem])).rows[0];
+      if (previa) {
+        if (previa.ticket_numero !== String(t.numero) || previa.huella !== huella) return bad(res, 'Esa "Idempotency-Key" ya se usó con otro pedido distinto.', 422);
+        if (!previa.respuesta) return bad(res, 'Ese pedido ya se está procesando. Esperá unos segundos y reintentá.', 409);
+        return ok(res, previa.respuesta); // mismo pedido: misma respuesta, sin reenviar nada
+      }
+      const ins = await pool.query('insert into api_automatizacion_idempotencia (clave, ticket_numero, huella) values ($1,$2,$3) on conflict (clave) do nothing returning clave', [claveIdem, String(t.numero), huella]);
+      if (!ins.rows.length) return bad(res, 'Ese pedido ya se está procesando. Esperá unos segundos y reintentá.', 409);
+      idemReservada = true;
+    }
+    if (t.estado === 'Resuelto' || t.estado === 'Cerrado') return bad(res, 'El ticket está Resuelto o Cerrado: no admite respuestas por API.', 422);
+    const autor = cfg.api_auto_usuario_id ? (await pool.query('select id, nombre, apellido, firma_html from usuarios where id=$1', [cfg.api_auto_usuario_id])).rows[0] : null;
+    if (!autor) return bad(res, 'La clave no tiene un usuario asignado. Elegilo en Configuración → API ("Actúa como").', 409);
+
+    // Un solo envío a la vez por ticket (dos pedidos simultáneos no pueden mandar el mismo correo dos veces).
+    await client.query('select pg_advisory_lock(hashtextextended($1, 0))', ['api-enviar:' + t.id]);
+    bloqueado = true;
+    const borrador = (await client.query('select cuerpo, creado from tickets_borradores where ticket_id=$1', [t.id])).rows[0];
+    if (!borrador) return bad(res, 'El ticket no tiene borrador para enviar.', 409);
+    if (Math.floor(new Date(borrador.creado).getTime()) !== Math.floor(fechaPedida)) return bad(res, 'El borrador cambió desde que lo revisaste ("borrador_creado" no coincide). No se envió nada.', 409);
+
+    const tk = (await client.query('select id, numero, asunto, remitente_email, asignado_a, estado from tickets where id=$1', [t.id])).rows[0];
+    const propias = [cfg.casilla_email, cfg.smtp_usuario, cfg.imap_usuario].filter(Boolean).map(a => a.toLowerCase());
+    const cc = (await collectTicketCCs(tk.id)).filter(a => a && !propias.includes(a.toLowerCase()));
+    const autorNombre = `${autor.nombre} ${autor.apellido}`.trim();
+    const firmaHtml = (incluirFirma && autor.firma_html) ? autor.firma_html : '';
+    const htmlBody = `<div style="white-space:pre-wrap;font-family:sans-serif;">${cuerpoATextoConBotones(borrador.cuerpo)}</div>${firmaHtml ? `<div style="margin-top:16px;">${firmaHtml}</div>` : ''}`;
+
+    // 1) Primero se envía. Si no sale, no se toca nada (el borrador y el estado quedan como estaban).
+    const salio = await enviarEmailReal({ to: tk.remitente_email, cc, subject: `[${tk.numero}] ${tk.asunto}`, text: borrador.cuerpo, html: htmlBody, ticketId: tk.id });
+    if (!salio) return bad(res, 'No se pudo enviar el correo. El borrador y el estado quedaron como estaban.', 502);
+
+    // 2) Recién ahí se registra, igual que la pantalla.
+    const msg = (await pool.query(
+      `insert into mensajes (ticket_id, tipo, autor, cuerpo, cc, adjuntos, firma_html) values ($1,'saliente',$2,$3,$4,$5,$6) returning id, fecha`,
+      [tk.id, autorNombre, borrador.cuerpo, cc, JSON.stringify([]), firmaHtml])).rows[0];
+    if (!tk.asignado_a) {
+      await pool.query('update tickets set asignado_a=$1 where id=$2', [autor.id, tk.id]);
+      await actualizarBotonTomarEnGrupo(tk.id, autorNombre).catch(e => console.error('No se pudo actualizar el botón de Telegram:', e.message));
+    }
+    if (tk.estado === 'Abierto') await pool.query('update tickets set estado=$1 where id=$2', ['En progreso', tk.id]);
+    await pool.query('update tickets set necesita_atencion=false where id=$1', [tk.id]);
+    await pool.query('delete from tickets_borradores where ticket_id=$1', [tk.id]);
+    // Si pidió pasar a "Esperando al Cliente": se cambia el estado SIN el aviso automático (el cliente ya recibió la respuesta).
+    if (estadoDespues) await aplicarCambioEstado(tk.id, estadoDespues, { sinAviso: true });
+    await pool.query('update tickets set actualizado=now() where id=$1', [tk.id]);
+    const estadoFinal = (await pool.query('select estado from tickets where id=$1', [tk.id])).rows[0].estado;
+    const respuesta = { numero: tk.numero, mensaje_id: msg.id, fecha: msg.fecha, para: tk.remitente_email, cc, estado: estadoFinal, correo_automatico_enviado: false };
+    if (claveIdem) await pool.query('update api_automatizacion_idempotencia set respuesta=$2 where clave=$1', [claveIdem, JSON.stringify(respuesta)]);
+    exito = true;
+    ok(res, respuesta);
+  } catch (e) {
+    console.error('Error en POST /api/automatizacion/.../enviar:', e.message);
+    if (!res.headersSent) bad(res, 'Error interno al enviar.', 500);
+  } finally {
+    if (bloqueado) await client.query('select pg_advisory_unlock(hashtextextended($1, 0))', ['api-enviar:' + t.id]).catch(() => {});
+    client.release();
+    if (idemReservada && !exito) await pool.query('delete from api_automatizacion_idempotencia where clave=$1', [claveIdem]).catch(() => {});
+  }
+});
 app.patch('/api/automatizacion/tickets/:numero', requireApiAutomatizacion, async (req, res) => {
   const t = await apiAutoTicketPorNumero(req.params.numero);
   if (!t) return bad(res, 'Ticket no encontrado.', 404);
@@ -1445,8 +1572,11 @@ app.patch('/api/automatizacion/tickets/:numero', requireApiAutomatizacion, async
   if (categoria === undefined && estado === undefined && !hayTecnico) return bad(res, 'No hay nada para cambiar: enviá "categoria", "estado" y/o "tecnico".');
   if (categoria !== undefined && !CATEGORIAS.includes(categoria)) return bad(res, `Categoría inválida. Opciones: ${CATEGORIAS.join(', ')}.`);
   if (estado !== undefined && !API_AUTO_ESTADOS_PERMITIDOS.includes(estado)) {
-    return bad(res, `Por API solo se puede poner el estado: ${API_AUTO_ESTADOS_PERMITIDOS.join(' o ')}. Los demás estados avisan al cliente y se cambian a mano.`);
+    return bad(res, `Por API solo se puede poner el estado: ${API_AUTO_ESTADOS_PERMITIDOS.join(', ')}. Resuelto y Cerrado se cambian a mano.`);
   }
+  // Pasar a "Esperando al Cliente" le manda un correo al cliente: solo con el interruptor de envíos encendido.
+  // Se revisa ANTES de cambiar nada, para no dejar el pedido a medias.
+  if (estado === 'Esperando al Cliente' && !(await getConfig()).api_auto_envios) return bad(res, API_AUTO_MSG_ENVIOS_APAGADO, 403);
   let nuevoTecnico; // undefined = sin cambio, null = sin asignar, objeto = técnico
   if (hayTecnico) {
     const v = req.body.tecnico;
@@ -1468,10 +1598,17 @@ app.patch('/api/automatizacion/tickets/:numero', requireApiAutomatizacion, async
     else await pool.query('update tickets set categoria=$1, subcategoria=null, actualizado=now() where id=$2', [categoria, t.id]);
     cambios.push(`Categoría: ${t.categoria} → ${categoria}`);
   }
+  let correoAutomaticoEnviado = false;
   if (estado !== undefined && estado !== t.estado) {
-    // Directo a la base, SIN aplicarCambioEstado: no manda ningún correo al cliente.
-    await pool.query('update tickets set estado=$1, actualizado=now() where id=$2', [estado, t.id]);
-    cambios.push(`Estado: ${t.estado} → ${estado}`);
+    if (estado === 'Esperando al Cliente') {
+      // Igual que la pantalla: incluye el correo automático "El técnico ha respondido su consulta…".
+      correoAutomaticoEnviado = await aplicarCambioEstado(t.id, estado);
+      cambios.push(`Estado: ${t.estado} → ${estado}${correoAutomaticoEnviado ? ' (se avisó al cliente)' : ''}`);
+    } else {
+      // Abierto / En progreso: directo a la base, SIN aplicarCambioEstado: no manda ningún correo al cliente.
+      await pool.query('update tickets set estado=$1, actualizado=now() where id=$2', [estado, t.id]);
+      cambios.push(`Estado: ${t.estado} → ${estado}`);
+    }
   }
   if (nuevoTecnico !== undefined) {
     const idNuevo = nuevoTecnico ? nuevoTecnico.id : null;
@@ -1486,17 +1623,18 @@ app.patch('/api/automatizacion/tickets/:numero', requireApiAutomatizacion, async
       [t.id, 'Cambios hechos por la automatización: ' + cambios.join(' · ')]);
   }
   const actualizado = await apiAutoTicketPorNumero(t.numero);
-  ok(res, { ok: true, cambios, ticket: apiAutoResumenTicket(actualizado) });
+  ok(res, { ok: true, cambios, correo_automatico_enviado: correoAutomaticoEnviado, ticket: apiAutoResumenTicket(actualizado) });
 });
 // Administración de la clave (solo superadmin, desde Configuración → API)
 app.get('/api/config/api-automatizacion', requireStaff, requireSuperadmin, async (req, res) => {
-  const c = (await pool.query('select api_auto_key_hash, api_auto_activa, api_auto_creada, api_auto_ultimo_uso from configuracion where id=1')).rows[0] || {};
+  const c = (await pool.query('select api_auto_key_hash, api_auto_activa, api_auto_creada, api_auto_ultimo_uso, api_auto_usuario_id, api_auto_envios from configuracion where id=1')).rows[0] || {};
   const log = (await pool.query('select fecha, metodo, ruta, ticket, codigo from api_automatizacion_log order by fecha desc limit 30')).rows;
-  ok(res, { tieneClave: !!c.api_auto_key_hash, activa: !!c.api_auto_activa, creada: c.api_auto_creada || null, ultimoUso: c.api_auto_ultimo_uso || null, log });
+  ok(res, { tieneClave: !!c.api_auto_key_hash, activa: !!c.api_auto_activa, creada: c.api_auto_creada || null, ultimoUso: c.api_auto_ultimo_uso || null,
+    usuarioId: c.api_auto_usuario_id || null, envios: !!c.api_auto_envios, log });
 });
 app.post('/api/config/api-automatizacion/generar', requireStaff, requireSuperadmin, async (req, res) => {
   const clave = 'bcm_' + crypto.randomBytes(24).toString('hex');
-  await pool.query('update configuracion set api_auto_key_hash=$1, api_auto_activa=true, api_auto_creada=now(), api_auto_ultimo_uso=null where id=1', [apiAutoHash(clave)]);
+  await pool.query('update configuracion set api_auto_key_hash=$1, api_auto_activa=true, api_auto_creada=now(), api_auto_ultimo_uso=null, api_auto_envios=false where id=1', [apiAutoHash(clave)]);
   ok(res, { clave }); // única vez que se muestra
 });
 app.put('/api/config/api-automatizacion/activa', requireStaff, requireSuperadmin, async (req, res) => {
@@ -1505,6 +1643,24 @@ app.put('/api/config/api-automatizacion/activa', requireStaff, requireSuperadmin
   if (activa && !(c && c.api_auto_key_hash)) return bad(res, 'Primero generá una clave.');
   await pool.query('update configuracion set api_auto_activa=$1 where id=1', [activa]);
   ok(res, { ok: true, activa });
+});
+// Permisos de la clave (solo superadmin): con qué usuario actúa y si puede mandar correos a clientes.
+app.put('/api/config/api-automatizacion/permisos', requireStaff, requireSuperadmin, async (req, res) => {
+  const b = req.body || {};
+  const c = (await pool.query('select api_auto_usuario_id, api_auto_envios from configuracion where id=1')).rows[0] || {};
+  let usuarioId = c.api_auto_usuario_id || null, envios = !!c.api_auto_envios;
+  if (Object.prototype.hasOwnProperty.call(b, 'usuarioId')) {
+    if (!b.usuarioId) usuarioId = null;
+    else {
+      const u = (await pool.query('select id from usuarios where id=$1', [String(b.usuarioId)])).rows[0];
+      if (!u) return bad(res, 'Usuario no encontrado.');
+      usuarioId = u.id;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(b, 'envios')) envios = !!b.envios;
+  if (envios && !usuarioId) return bad(res, 'Primero elegí con qué usuario actúa la clave.');
+  await pool.query('update configuracion set api_auto_usuario_id=$1, api_auto_envios=$2 where id=1', [usuarioId, envios]);
+  ok(res, { ok: true, usuarioId, envios });
 });
 // Para el personal: descartar el borrador automático desde la pantalla del ticket
 app.delete('/api/tickets/:id/borrador', requireStaff, async (req, res) => {
