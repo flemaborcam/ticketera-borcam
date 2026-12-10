@@ -1203,8 +1203,9 @@ app.post('/api/auth/logout', (req, res) => {
 app.get('/api/auth/me', async (req, res) => {
   if (!req.session || !req.session.type) return ok(res, { session: null });
   if (req.session.type === 'staff') {
-    const u = (await pool.query('select id,nombre,apellido,telefono,email,cargo,firma_html,es_superadmin,telegram_chat_id,telegram_link_code,foto_path from usuarios where id=$1', [req.session.userId])).rows[0];
+    const u = (await pool.query('select id,nombre,apellido,telefono,email,cargo,firma_html,es_superadmin,telegram_chat_id,telegram_link_code,foto_path,acceso_obras from usuarios where id=$1', [req.session.userId])).rows[0];
     if (!u) return ok(res, { session: null });
+    u.es_admin_obras = await esAdminObras(u.id);
     return ok(res, { session: { type: 'staff', usuario: u } });
   } else {
     const c = (await pool.query('select id,nombre,direccion,telefono,correo,rol from clientes where id=$1', [req.session.clienteId])).rows[0];
@@ -3391,13 +3392,16 @@ app.get('/api/reportes', requireStaff, requireSuperadmin, async (req, res) => {
   } catch (e) { bad(res, 'No se pudo armar el reporte: ' + e.message); }
 });
 app.get('/api/usuarios', requireStaff, async (req, res) => {
-  const usuarios = (await pool.query('select id,nombre,apellido,telefono,email,cargo,es_superadmin,foto_path from usuarios order by nombre')).rows;
+  const usuarios = (await pool.query('select id,nombre,apellido,telefono,email,cargo,es_superadmin,foto_path,acceso_obras from usuarios order by nombre')).rows;
+  // Quién tiene acceso a Obras solo lo ve el administrador de Obras (es quien lo reparte).
+  if (!(await esAdminObras(req.session.userId))) usuarios.forEach(u => { delete u.acceso_obras; });
   ok(res, usuarios);
 });
 // Solo un Superadmin puede dar de alta usuarios directamente (sin pasar por el registro)
 app.post('/api/usuarios', requireStaff, requireSuperadmin, async (req, res) => {
-  const { nombre, apellido, telefono, email, cargo, password, esSuperadmin } = req.body;
+  const { nombre, apellido, telefono, email, cargo, password, esSuperadmin, accesoObras } = req.body;
   if (!nombre || !apellido || !email || !password || !cargo) return bad(res, 'Completá todos los campos obligatorios.');
+  if (accesoObras && !(await esAdminObras(req.session.userId))) return bad(res, 'Solo el administrador de Obras puede dar acceso a Obras.', 403);
   if (password.length < 6) return bad(res, 'La contraseña debe tener al menos 6 caracteres.');
   const existe = (await pool.query('select id from usuarios where lower(email)=$1', [email.toLowerCase()])).rows[0];
   if (existe) return bad(res, 'Ya existe una cuenta registrada con ese correo.');
@@ -3407,6 +3411,7 @@ app.post('/api/usuarios', requireStaff, requireSuperadmin, async (req, res) => {
      values ($1,$2,$3,$4,$5,$6,$7) returning id`,
     [nombre, apellido, telefono || '', email.toLowerCase(), hash, cargo, !!esSuperadmin]
   );
+  if (accesoObras) await pool.query('update usuarios set acceso_obras=true where id=$1', [r.rows[0].id]);
   ok(res, { id: r.rows[0].id });
 });
 app.put('/api/usuarios/me', requireStaff, async (req, res) => {
@@ -3424,7 +3429,16 @@ app.put('/api/usuarios/me', requireStaff, async (req, res) => {
 });
 // Solo un Superadmin puede editar los datos de otro usuario del sistema
 app.put('/api/usuarios/:id', requireStaff, requireSuperadmin, async (req, res) => {
-  const { nombre, apellido, telefono, cargo, esSuperadmin, password } = req.body;
+  const { nombre, apellido, telefono, cargo, esSuperadmin, password, accesoObras } = req.body;
+  // Acceso a Obras: solo lo puede cambiar el administrador de Obras (si otro superadmin intenta tocarlo, 403).
+  if (accesoObras !== undefined) {
+    const actual = (await pool.query('select acceso_obras from usuarios where id=$1', [req.params.id])).rows[0];
+    if (!actual) return bad(res, 'Usuario no encontrado.', 404);
+    if (!!accesoObras !== !!actual.acceso_obras) {
+      if (!(await esAdminObras(req.session.userId))) return bad(res, 'Solo el administrador de Obras puede cambiar el acceso a Obras.', 403);
+      await pool.query('update usuarios set acceso_obras=$1 where id=$2', [!!accesoObras, req.params.id]);
+    }
+  }
   if (password) {
     if (password.length < 6) return bad(res, 'La contraseña debe tener al menos 6 caracteres.');
     const hash = bcrypt.hashSync(password, 10);
@@ -6298,6 +6312,334 @@ app.get('/api/adjuntos/:ticketId/:mensajeId/:adjuntoId', async (req, res) => {
   }
 });
 /* ---------------- Fallback ---------------- */
+/* ---------------- Obras (instalaciones de obra) ----------------
+   Seguimiento de una obra completa: etapas con tareas tildables (el avance sale solo), jornadas (qué día se fue,
+   quiénes fueron, horas, tareas hechas) y fotos de cada jornada. Solo lo ven los usuarios con "Acceso a Obras";
+   ese permiso lo reparte únicamente el administrador de Obras (configuracion.obras_admin_usuario_id, por defecto
+   Federico). Se controla acá en el servidor, no solo escondiendo el menú. */
+const OBRAS_ADMIN_EMAIL = (process.env.OBRAS_ADMIN_EMAIL || 'f.lema@borcam.com.uy').toLowerCase();
+const OBRA_ESTADOS = ['planificada', 'en_curso', 'pausada', 'terminada'];
+const OBRA_ETAPAS_BASE = ['Canalización', 'Cableado', 'Montaje', 'Configuración y pruebas', 'Entrega'];
+const OBRA_MAX_FOTOS_JORNADA = 12;
+pool.query('alter table usuarios add column if not exists acceso_obras boolean not null default false')
+  .then(() => pool.query('alter table configuracion add column if not exists obras_admin_usuario_id uuid references usuarios(id) on delete set null'))
+  .then(async () => {
+    // Una sola vez: el administrador de Obras arranca siendo Federico y es el único con acceso.
+    const c = (await pool.query('select obras_admin_usuario_id from configuracion where id=1')).rows[0];
+    if (c && !c.obras_admin_usuario_id) {
+      const f = (await pool.query('select id from usuarios where lower(email)=$1', [OBRAS_ADMIN_EMAIL])).rows[0];
+      if (f) {
+        await pool.query('update configuracion set obras_admin_usuario_id=$1 where id=1', [f.id]);
+        await pool.query('update usuarios set acceso_obras=true where id=$1', [f.id]);
+      }
+    }
+  })
+  .then(() => pool.query(`create table if not exists obras (
+    id uuid primary key default gen_random_uuid(),
+    nombre text not null,
+    cliente_id uuid references clientes(id) on delete set null,
+    direccion text not null default '',
+    fecha_inicio date, fecha_fin_estimada date,
+    responsable_id uuid references usuarios(id) on delete set null,
+    estado text not null default 'planificada',
+    notas text not null default '',
+    creado timestamptz not null default now(), creado_por text)`))
+  .then(() => pool.query(`create table if not exists obra_etapas (
+    id uuid primary key default gen_random_uuid(),
+    obra_id uuid not null references obras(id) on delete cascade,
+    orden int not null default 0, nombre text not null)`))
+  .then(() => pool.query(`create table if not exists obra_tareas (
+    id uuid primary key default gen_random_uuid(),
+    etapa_id uuid not null references obra_etapas(id) on delete cascade,
+    obra_id uuid not null references obras(id) on delete cascade,
+    orden int not null default 0, texto text not null,
+    hecha boolean not null default false, hecha_fecha timestamptz, hecha_por text)`))
+  .then(() => pool.query(`create table if not exists obra_jornadas (
+    id uuid primary key default gen_random_uuid(),
+    obra_id uuid not null references obras(id) on delete cascade,
+    etapa_id uuid references obra_etapas(id) on delete set null,
+    fecha date not null, hora_inicio text, hora_fin text,
+    horas numeric(5,2) not null default 0,
+    personas jsonb not null default '[]'::jsonb,
+    tareas_realizadas text not null default '', observaciones text not null default '',
+    fotos jsonb not null default '[]'::jsonb,
+    creado timestamptz not null default now(), creado_por text)`))
+  .then(() => pool.query('create index if not exists idx_obra_jornadas_obra on obra_jornadas(obra_id, fecha desc)'))
+  .catch(e => console.error('No se pudo migrar Obras:', e.message));
+
+async function esAdminObras(userId) {
+  const c = (await pool.query('select obras_admin_usuario_id from configuracion where id=1')).rows[0];
+  return !!(c && c.obras_admin_usuario_id && String(c.obras_admin_usuario_id) === String(userId));
+}
+async function requireObras(req, res, next) {
+  try {
+    const u = (await pool.query('select acceso_obras from usuarios where id=$1', [req.session.userId])).rows[0];
+    if (!u || !u.acceso_obras) return res.status(403).json({ error: 'No tenés acceso al módulo de Obras.' });
+    next();
+  } catch (e) { res.status(500).json({ error: 'Error validando el acceso a Obras.' }); }
+}
+async function requireAdminObras(req, res, next) {
+  try {
+    if (!(await esAdminObras(req.session.userId))) return res.status(403).json({ error: 'Solo el administrador de Obras puede hacer esto.' });
+    next();
+  } catch (e) { res.status(500).json({ error: 'Error validando el permiso.' }); }
+}
+const rutaObras = fn => (req, res) => Promise.resolve(fn(req, res)).catch(e => { console.error('Obras:', e.message); if (!res.headersSent) bad(res, 'Error interno.', 500); });
+const OBRAS_ACC = [requireStaff, requireObras];
+const esFechaISO = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
+const esUuid = s => typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+function obraHoras(inicio, fin, horas) {
+  const re = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (re.test(inicio || '') && re.test(fin || '')) {
+    const [a, b] = [inicio, fin].map(h => Number(h.slice(0, 2)) * 60 + Number(h.slice(3)));
+    if (b > a) return Math.round(((b - a) / 60) * 100) / 100;
+  }
+  const n = Number(horas);
+  return Number.isFinite(n) && n >= 0 && n <= 24 ? Math.round(n * 100) / 100 : 0;
+}
+const SQL_OBRA_RESUMEN = `
+  select o.id, o.nombre, o.cliente_id, o.direccion, to_char(o.fecha_inicio,'YYYY-MM-DD') as fecha_inicio,
+         to_char(o.fecha_fin_estimada,'YYYY-MM-DD') as fecha_fin_estimada, o.responsable_id, o.estado, o.notas, o.creado,
+         c.nombre as cliente_nombre,
+         nullif(trim(coalesce(u.nombre,'') || ' ' || coalesce(u.apellido,'')), '') as responsable_nombre,
+         (select count(*)::int from obra_tareas t where t.obra_id = o.id) as total_tareas,
+         (select count(*)::int from obra_tareas t where t.obra_id = o.id and t.hecha) as tareas_hechas,
+         (select count(*)::int from obra_jornadas j where j.obra_id = o.id) as jornadas,
+         (select coalesce(sum(j.horas),0)::float from obra_jornadas j where j.obra_id = o.id) as horas,
+         (select to_char(max(j.fecha),'YYYY-MM-DD') from obra_jornadas j where j.obra_id = o.id) as ultima_jornada
+  from obras o
+  left join clientes c on c.id = o.cliente_id
+  left join usuarios u on u.id = o.responsable_id`;
+const obraConAvance = r => ({ ...r, avance: r.total_tareas ? Math.round((r.tareas_hechas * 100) / r.total_tareas) : 0 });
+function obraCamposValidos(b, parcial) {
+  const out = {};
+  if (!parcial || b.nombre !== undefined) { const n = String(b.nombre || '').trim(); if (!n) return { error: 'Falta el nombre de la obra.' }; out.nombre = n.slice(0, 200); }
+  if (b.clienteId !== undefined) { if (b.clienteId && !esUuid(b.clienteId)) return { error: 'Cliente inválido.' }; out.cliente_id = b.clienteId || null; }
+  if (b.direccion !== undefined) out.direccion = String(b.direccion || '').trim().slice(0, 300);
+  if (b.fechaInicio !== undefined) { if (b.fechaInicio && !esFechaISO(b.fechaInicio)) return { error: 'Fecha de inicio inválida.' }; out.fecha_inicio = b.fechaInicio || null; }
+  if (b.fechaFinEstimada !== undefined) { if (b.fechaFinEstimada && !esFechaISO(b.fechaFinEstimada)) return { error: 'Fecha de fin estimada inválida.' }; out.fecha_fin_estimada = b.fechaFinEstimada || null; }
+  if (b.responsableId !== undefined) { if (b.responsableId && !esUuid(b.responsableId)) return { error: 'Responsable inválido.' }; out.responsable_id = b.responsableId || null; }
+  if (b.estado !== undefined) { if (!OBRA_ESTADOS.includes(b.estado)) return { error: 'Estado inválido.' }; out.estado = b.estado; }
+  if (b.notas !== undefined) out.notas = String(b.notas || '').trim().slice(0, 4000);
+  return { campos: out };
+}
+async function obraDetalle(id) {
+  const o = (await pool.query(SQL_OBRA_RESUMEN + ' where o.id = $1', [id])).rows[0];
+  if (!o) return null;
+  const etapas = (await pool.query('select id, nombre, orden from obra_etapas where obra_id=$1 order by orden, nombre', [id])).rows;
+  const tareas = (await pool.query('select id, etapa_id, texto, hecha, hecha_fecha, hecha_por, orden from obra_tareas where obra_id=$1 order by orden, texto', [id])).rows;
+  const jornadas = (await pool.query(
+    `select id, etapa_id, to_char(fecha,'YYYY-MM-DD') as fecha, hora_inicio, hora_fin, horas::float as horas, personas, tareas_realizadas, observaciones, fotos, creado, creado_por
+     from obra_jornadas where obra_id=$1 order by fecha desc, creado desc`, [id])).rows
+    .map(j => ({ ...j, fotos: (j.fotos || []).map(f => ({ id: f.id, nota: f.nota || '', fecha: f.fecha })) }));
+  const etapasOut = etapas.map(e => {
+    const ts = tareas.filter(t => String(t.etapa_id) === String(e.id));
+    const js = jornadas.filter(j => String(j.etapa_id) === String(e.id));
+    return { ...e, tareas: ts, jornadas: js.length, horas: Math.round(js.reduce((s, j) => s + (j.horas || 0), 0) * 100) / 100,
+      avance: ts.length ? Math.round((ts.filter(t => t.hecha).length * 100) / ts.length) : 0 };
+  });
+  return { obra: obraConAvance(o), etapas: etapasOut, jornadas };
+}
+app.get('/api/obras', OBRAS_ACC, rutaObras(async (req, res) => {
+  const rows = (await pool.query(SQL_OBRA_RESUMEN + ' order by (o.estado = \'terminada\'), o.creado desc')).rows;
+  ok(res, rows.map(obraConAvance));
+}));
+app.post('/api/obras', OBRAS_ACC, rutaObras(async (req, res) => {
+  const v = obraCamposValidos(req.body || {}, false);
+  if (v.error) return bad(res, v.error);
+  const staff = (await pool.query('select nombre, apellido from usuarios where id=$1', [req.session.userId])).rows[0];
+  const c = v.campos;
+  const r = await pool.query(
+    `insert into obras (nombre, cliente_id, direccion, fecha_inicio, fecha_fin_estimada, responsable_id, estado, notas, creado_por)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id`,
+    [c.nombre, c.cliente_id || null, c.direccion || '', c.fecha_inicio || null, c.fecha_fin_estimada || null, c.responsable_id || null, c.estado || 'planificada', c.notas || '',
+     staff ? `${staff.nombre} ${staff.apellido}` : null]);
+  const id = r.rows[0].id;
+  if ((req.body || {}).usarPlantilla !== false) {
+    for (let i = 0; i < OBRA_ETAPAS_BASE.length; i++) await pool.query('insert into obra_etapas (obra_id, orden, nombre) values ($1,$2,$3)', [id, i + 1, OBRA_ETAPAS_BASE[i]]);
+  }
+  ok(res, await obraDetalle(id));
+}));
+app.get('/api/obras/:id', OBRAS_ACC, rutaObras(async (req, res) => {
+  if (!esUuid(req.params.id)) return bad(res, 'Obra no encontrada.', 404);
+  const d = await obraDetalle(req.params.id);
+  if (!d) return bad(res, 'Obra no encontrada.', 404);
+  ok(res, d);
+}));
+app.put('/api/obras/:id', OBRAS_ACC, rutaObras(async (req, res) => {
+  if (!esUuid(req.params.id)) return bad(res, 'Obra no encontrada.', 404);
+  const v = obraCamposValidos(req.body || {}, true);
+  if (v.error) return bad(res, v.error);
+  const claves = Object.keys(v.campos);
+  if (!claves.length) return bad(res, 'No hay nada para cambiar.');
+  const r = await pool.query(`update obras set ${claves.map((k, i) => `${k}=$${i + 1}`).join(', ')} where id=$${claves.length + 1} returning id`, [...claves.map(k => v.campos[k]), req.params.id]);
+  if (!r.rows[0]) return bad(res, 'Obra no encontrada.', 404);
+  ok(res, await obraDetalle(req.params.id));
+}));
+app.delete('/api/obras/:id', requireStaff, requireObras, requireAdminObras, rutaObras(async (req, res) => {
+  if (!esUuid(req.params.id)) return bad(res, 'Obra no encontrada.', 404);
+  const js = (await pool.query('select fotos from obra_jornadas where obra_id=$1', [req.params.id])).rows;
+  const paths = js.flatMap(j => (j.fotos || []).map(f => f.path)).filter(Boolean);
+  if (paths.length) await eliminarArchivosStorage(paths).catch(e => console.error('No se pudieron borrar las fotos de la obra:', e.message));
+  await pool.query('delete from obras where id=$1', [req.params.id]);
+  ok(res, { ok: true });
+}));
+/* Etapas y tareas */
+app.post('/api/obras/:id/etapas', OBRAS_ACC, rutaObras(async (req, res) => {
+  if (!esUuid(req.params.id)) return bad(res, 'Obra no encontrada.', 404);
+  const nombre = String((req.body || {}).nombre || '').trim().slice(0, 120);
+  if (!nombre) return bad(res, 'Falta el nombre de la etapa.');
+  if (!(await pool.query('select 1 from obras where id=$1', [req.params.id])).rows[0]) return bad(res, 'Obra no encontrada.', 404);
+  const orden = (await pool.query('select coalesce(max(orden),0)+1 as n from obra_etapas where obra_id=$1', [req.params.id])).rows[0].n;
+  await pool.query('insert into obra_etapas (obra_id, orden, nombre) values ($1,$2,$3)', [req.params.id, orden, nombre]);
+  ok(res, await obraDetalle(req.params.id));
+}));
+async function obraIdDeEtapa(etapaId) { return esUuid(etapaId) ? ((await pool.query('select obra_id from obra_etapas where id=$1', [etapaId])).rows[0] || {}).obra_id : null; }
+app.put('/api/obras/etapas/:etapaId', OBRAS_ACC, rutaObras(async (req, res) => {
+  const obraId = await obraIdDeEtapa(req.params.etapaId);
+  if (!obraId) return bad(res, 'Etapa no encontrada.', 404);
+  const nombre = String((req.body || {}).nombre || '').trim().slice(0, 120);
+  if (!nombre) return bad(res, 'Falta el nombre de la etapa.');
+  await pool.query('update obra_etapas set nombre=$1 where id=$2', [nombre, req.params.etapaId]);
+  ok(res, await obraDetalle(obraId));
+}));
+app.delete('/api/obras/etapas/:etapaId', OBRAS_ACC, rutaObras(async (req, res) => {
+  const obraId = await obraIdDeEtapa(req.params.etapaId);
+  if (!obraId) return bad(res, 'Etapa no encontrada.', 404);
+  await pool.query('delete from obra_etapas where id=$1', [req.params.etapaId]);
+  ok(res, await obraDetalle(obraId));
+}));
+app.post('/api/obras/etapas/:etapaId/tareas', OBRAS_ACC, rutaObras(async (req, res) => {
+  const obraId = await obraIdDeEtapa(req.params.etapaId);
+  if (!obraId) return bad(res, 'Etapa no encontrada.', 404);
+  const texto = String((req.body || {}).texto || '').trim().slice(0, 300);
+  if (!texto) return bad(res, 'Escribí la tarea.');
+  const orden = (await pool.query('select coalesce(max(orden),0)+1 as n from obra_tareas where etapa_id=$1', [req.params.etapaId])).rows[0].n;
+  await pool.query('insert into obra_tareas (etapa_id, obra_id, orden, texto) values ($1,$2,$3,$4)', [req.params.etapaId, obraId, orden, texto]);
+  ok(res, await obraDetalle(obraId));
+}));
+app.put('/api/obras/tareas/:tareaId', OBRAS_ACC, rutaObras(async (req, res) => {
+  const t = esUuid(req.params.tareaId) ? (await pool.query('select id, obra_id from obra_tareas where id=$1', [req.params.tareaId])).rows[0] : null;
+  if (!t) return bad(res, 'Tarea no encontrada.', 404);
+  const b = req.body || {};
+  if (b.texto !== undefined) {
+    const texto = String(b.texto || '').trim().slice(0, 300);
+    if (!texto) return bad(res, 'Escribí la tarea.');
+    await pool.query('update obra_tareas set texto=$1 where id=$2', [texto, t.id]);
+  }
+  if (b.hecha !== undefined) {
+    const staff = (await pool.query('select nombre, apellido from usuarios where id=$1', [req.session.userId])).rows[0];
+    if (b.hecha) await pool.query('update obra_tareas set hecha=true, hecha_fecha=now(), hecha_por=$1 where id=$2', [staff ? `${staff.nombre} ${staff.apellido}` : null, t.id]);
+    else await pool.query('update obra_tareas set hecha=false, hecha_fecha=null, hecha_por=null where id=$1', [t.id]);
+  }
+  ok(res, await obraDetalle(t.obra_id));
+}));
+app.delete('/api/obras/tareas/:tareaId', OBRAS_ACC, rutaObras(async (req, res) => {
+  const t = esUuid(req.params.tareaId) ? (await pool.query('select id, obra_id from obra_tareas where id=$1', [req.params.tareaId])).rows[0] : null;
+  if (!t) return bad(res, 'Tarea no encontrada.', 404);
+  await pool.query('delete from obra_tareas where id=$1', [t.id]);
+  ok(res, await obraDetalle(t.obra_id));
+}));
+/* Jornadas */
+async function jornadaCampos(obraId, b) {
+  if (!esFechaISO(b.fecha)) return { error: 'Falta la fecha de la jornada.' };
+  let etapaId = null;
+  if (b.etapaId) {
+    if (!esUuid(b.etapaId) || !(await pool.query('select 1 from obra_etapas where id=$1 and obra_id=$2', [b.etapaId, obraId])).rows[0]) return { error: 'Etapa inválida.' };
+    etapaId = b.etapaId;
+  }
+  const hhmm = h => (/^([01]\d|2[0-3]):[0-5]\d$/.test(h || '') ? h : null);
+  const personas = (Array.isArray(b.personas) ? b.personas : []).slice(0, 30).map(p => ({
+    usuarioId: esUuid(p && p.usuarioId) ? p.usuarioId : null, nombre: String((p && p.nombre) || '').trim().slice(0, 80) })).filter(p => p.nombre);
+  return { campos: {
+    etapa_id: etapaId, fecha: b.fecha, hora_inicio: hhmm(b.horaInicio), hora_fin: hhmm(b.horaFin),
+    horas: obraHoras(b.horaInicio, b.horaFin, b.horas), personas: JSON.stringify(personas),
+    tareas_realizadas: String(b.tareasRealizadas || '').trim().slice(0, 4000), observaciones: String(b.observaciones || '').trim().slice(0, 4000) } };
+}
+async function marcarTareasHechas(obraId, ids, userId) {
+  const validos = (Array.isArray(ids) ? ids : []).filter(esUuid);
+  if (!validos.length) return;
+  const staff = (await pool.query('select nombre, apellido from usuarios where id=$1', [userId])).rows[0];
+  await pool.query('update obra_tareas set hecha=true, hecha_fecha=now(), hecha_por=$1 where obra_id=$2 and id = any($3::uuid[]) and not hecha',
+    [staff ? `${staff.nombre} ${staff.apellido}` : null, obraId, validos]);
+}
+app.post('/api/obras/:id/jornadas', OBRAS_ACC, rutaObras(async (req, res) => {
+  if (!esUuid(req.params.id)) return bad(res, 'Obra no encontrada.', 404);
+  const o = (await pool.query('select id, estado from obras where id=$1', [req.params.id])).rows[0];
+  if (!o) return bad(res, 'Obra no encontrada.', 404);
+  const v = await jornadaCampos(o.id, req.body || {});
+  if (v.error) return bad(res, v.error);
+  const c = v.campos;
+  const staff = (await pool.query('select nombre, apellido from usuarios where id=$1', [req.session.userId])).rows[0];
+  const r = await pool.query(
+    `insert into obra_jornadas (obra_id, etapa_id, fecha, hora_inicio, hora_fin, horas, personas, tareas_realizadas, observaciones, creado_por)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id`,
+    [o.id, c.etapa_id, c.fecha, c.hora_inicio, c.hora_fin, c.horas, c.personas, c.tareas_realizadas, c.observaciones, staff ? `${staff.nombre} ${staff.apellido}` : null]);
+  await marcarTareasHechas(o.id, (req.body || {}).tareasIds, req.session.userId);
+  if (o.estado === 'planificada') await pool.query(`update obras set estado='en_curso' where id=$1`, [o.id]);
+  const d = await obraDetalle(o.id);
+  d.jornadaId = r.rows[0].id;
+  ok(res, d);
+}));
+async function jornadaPorId(id) {
+  return esUuid(id) ? (await pool.query('select id, obra_id, fotos from obra_jornadas where id=$1', [id])).rows[0] : null;
+}
+app.put('/api/obras/jornadas/:jid', OBRAS_ACC, rutaObras(async (req, res) => {
+  const j = await jornadaPorId(req.params.jid);
+  if (!j) return bad(res, 'Jornada no encontrada.', 404);
+  const v = await jornadaCampos(j.obra_id, req.body || {});
+  if (v.error) return bad(res, v.error);
+  const c = v.campos;
+  await pool.query(
+    `update obra_jornadas set etapa_id=$1, fecha=$2, hora_inicio=$3, hora_fin=$4, horas=$5, personas=$6, tareas_realizadas=$7, observaciones=$8 where id=$9`,
+    [c.etapa_id, c.fecha, c.hora_inicio, c.hora_fin, c.horas, c.personas, c.tareas_realizadas, c.observaciones, j.id]);
+  await marcarTareasHechas(j.obra_id, (req.body || {}).tareasIds, req.session.userId);
+  ok(res, await obraDetalle(j.obra_id));
+}));
+app.delete('/api/obras/jornadas/:jid', OBRAS_ACC, rutaObras(async (req, res) => {
+  const j = await jornadaPorId(req.params.jid);
+  if (!j) return bad(res, 'Jornada no encontrada.', 404);
+  const paths = (j.fotos || []).map(f => f.path).filter(Boolean);
+  if (paths.length) await eliminarArchivosStorage(paths).catch(e => console.error('No se pudieron borrar las fotos de la jornada:', e.message));
+  await pool.query('delete from obra_jornadas where id=$1', [j.id]);
+  ok(res, await obraDetalle(j.obra_id));
+}));
+/* Fotos de una jornada (se achican en el celular antes de subir; salen del mismo Storage que los adjuntos) */
+app.post('/api/obras/jornadas/:jid/fotos', OBRAS_ACC, rutaObras(async (req, res) => {
+  const j = await jornadaPorId(req.params.jid);
+  if (!j) return bad(res, 'Jornada no encontrada.', 404);
+  const actuales = j.fotos || [];
+  if (actuales.length >= OBRA_MAX_FOTOS_JORNADA) return bad(res, `Ya hay ${OBRA_MAX_FOTOS_JORNADA} fotos en esta jornada (el máximo).`);
+  const m = String((req.body || {}).dataUrl || '').match(/^data:(image\/(?:jpeg|png));base64,(.+)$/);
+  if (!m) return bad(res, 'La foto tiene que ser JPG o PNG.');
+  const buffer = Buffer.from(m[2], 'base64');
+  if (!buffer.length || buffer.length > 4 * 1024 * 1024) return bad(res, 'La foto está vacía o pesa demasiado.');
+  const fotoId = crypto.randomUUID();
+  const path = `obras/${j.obra_id}/jornadas/${j.id}/${fotoId}.${m[1] === 'image/png' ? 'png' : 'jpg'}`;
+  try { await subirArchivoStorage(path, buffer, m[1]); } catch (e) { return bad(res, 'No se pudo guardar la foto: ' + e.message, 500); }
+  const nueva = { id: fotoId, path, mime: m[1], size: buffer.length, nota: String((req.body || {}).nota || '').trim().slice(0, 200), fecha: new Date().toISOString() };
+  await pool.query('update obra_jornadas set fotos=$1 where id=$2', [JSON.stringify([...actuales, nueva]), j.id]);
+  ok(res, await obraDetalle(j.obra_id));
+}));
+app.delete('/api/obras/jornadas/:jid/fotos/:fotoId', OBRAS_ACC, rutaObras(async (req, res) => {
+  const j = await jornadaPorId(req.params.jid);
+  if (!j) return bad(res, 'Jornada no encontrada.', 404);
+  const foto = (j.fotos || []).find(f => f.id === req.params.fotoId);
+  if (foto) await eliminarArchivosStorage([foto.path]).catch(e => console.error('No se pudo borrar la foto de Storage:', e.message));
+  await pool.query('update obra_jornadas set fotos=$1 where id=$2', [JSON.stringify((j.fotos || []).filter(f => f.id !== req.params.fotoId)), j.id]);
+  ok(res, await obraDetalle(j.obra_id));
+}));
+app.get('/api/obras/jornadas/:jid/fotos/:fotoId/ver', OBRAS_ACC, async (req, res) => {
+  try {
+    const j = await jornadaPorId(req.params.jid);
+    const foto = j && (j.fotos || []).find(f => f.id === req.params.fotoId);
+    if (!foto) return bad(res, 'No encontrada.', 404);
+    const up = await descargarArchivoStorage(foto.path);
+    res.setHeader('Content-Type', foto.mime || 'image/jpeg');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.send(Buffer.from(await up.arrayBuffer()));
+  } catch (e) { bad(res, 'No se pudo cargar la foto.', 500); }
+});
 app.get('*', (req, res) => {
   if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'No encontrado' });
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
