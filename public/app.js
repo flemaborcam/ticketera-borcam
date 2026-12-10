@@ -7833,7 +7833,7 @@ function obAvatares(personas) { return (personas || []).slice(0, 5).map((p, i) =
 function obFotoUrl(jid, fid) { return `/api/obras/jornadas/${jid}/fotos/${fid}/ver`; }
 async function cargarObras() { try { state.obras = await api('GET', '/api/obras'); } catch (e) { state.obras = []; showToast(e.message); } obRender(); }
 async function cargarObraDetalle(id) { try { state.obraDet = await api('GET', '/api/obras/' + id); } catch (e) { showToast(e.message); state.view = 'obras'; state.obras = null; } obRender(); }
-function abrirObra(id) { state.obraId = id; state.obraDet = null; state.view = 'obra'; render(); }
+function abrirObra(id) { state.obraTab = 'obra'; state.obraId = id; state.obraDet = null; state.view = 'obra'; render(); }
 function obActualizar(d) { if (d && d.obra) { state.obraDet = d; state.obras = null; } }
 function renderObrasLista() {
   if (state.obras === null) { cargarObras(); return '<div class="empty-state cargando">Cargando…</div>'; }
@@ -7871,16 +7871,17 @@ function renderObraDetalle() {
   }).join('');
   return `<div class="ob-back"><button class="ob-link" onclick="go('obras')">${iconoLucide('chevron-left')} Obras</button></div>
     <div class="page-head"><div><h1>${escapeHtml(o.nombre)} ${obChipEstado(o.estado)}</h1>
-      <div class="sub">${o.cliente_nombre ? escapeHtml(o.cliente_nombre) + ' · ' : ''}${o.direccion ? escapeHtml(o.direccion) + ' · ' : ''}${o.fecha_inicio ? 'Desde ' + obFecha(o.fecha_inicio, true) : ''}${o.fecha_fin_estimada ? ' · Fin estimado ' + obFecha(o.fecha_fin_estimada, true) : ''}${o.responsable_nombre ? ' · Responsable: ' + escapeHtml(o.responsable_nombre) : ''}</div></div>
+      <div class="sub">${[o.cliente_nombre ? escapeHtml(o.cliente_nombre) : '', o.direccion ? escapeHtml(o.direccion) : '', o.fecha_inicio ? 'Desde ' + obFecha(o.fecha_inicio, true) : '', o.fecha_fin_estimada ? 'Fin estimado ' + obFecha(o.fecha_fin_estimada, true) : '', o.responsable_nombre ? 'Responsable: ' + escapeHtml(o.responsable_nombre) : ''].filter(Boolean).join(' · ')}</div></div>
       <div class="page-head-actions"><button class="btn btn-ghost" onclick="abrirObraForm('${o.id}')">${iconoLucide('pencil')} Editar</button><button class="btn btn-primary" onclick="obJornadaForm()">${iconoLucide('plus')} Nueva jornada</button></div></div>
     ${o.notas ? `<div class="ob-notas">${escapeHtml(o.notas)}</div>` : ''}
     <div class="ob-avance"><div class="ob-avance-h"><b>Avance general</b><span>${o.avance}%</span></div><div class="ob-prog"><b style="width:${o.avance}%"></b></div>
       <div class="ob-kpis"><span><b>${o.tareas_hechas}/${o.total_tareas}</b> tareas</span><span><b>${o.jornadas}</b> jornadas</span><span><b>${obHoras(o.horas)}</b> trabajadas</span></div></div>
-    <div class="ob-sec"><h3>Etapas</h3><button class="btn btn-ghost sm" onclick="obTextoAbrir('etapa')">${iconoLucide('plus')} Etapa</button></div>
+    <div class="ob-tabs"><button class="ob-tab ${state.obraTab !== 'remitos' ? 'on' : ''}" onclick="obTab('obra')">Etapas y jornadas</button><button class="ob-tab ${state.obraTab === 'remitos' ? 'on' : ''}" onclick="obTab('remitos')">Remitos (${(state.obraDet.remitos || []).filter(r => r.estado !== 'anulado').length})</button></div>
+    ${state.obraTab === 'remitos' ? renderObraRemitos() : `<div class="ob-sec"><h3>Etapas</h3><button class="btn btn-ghost sm" onclick="obTextoAbrir('etapa')">${iconoLucide('plus')} Etapa</button></div>
     <div class="ob-etapas">${etapasHtml || '<div class="empty-state">Agregá la primera etapa.</div>'}</div>
     <div class="ob-sec"><h3>Jornadas</h3></div>
     <div class="ob-jors">${jornadasHtml || '<div class="empty-state">Todavía no hay jornadas. Registrá la primera con “Nueva jornada”.</div>'}</div>
-    ${fotos.length ? `<div class="ob-sec"><h3>Últimas fotos</h3></div><div class="ob-thumbs">${fotos.map(f => `<img src="${obFotoUrl(f.jid, f.fid)}" loading="lazy" alt="Foto de obra" onclick="obFotoAbrir('${f.jid}','${f.fid}')">`).join('')}</div>` : ''}
+    ${fotos.length ? `<div class="ob-sec"><h3>Últimas fotos</h3></div><div class="ob-thumbs">${fotos.map(f => `<img src="${obFotoUrl(f.jid, f.fid)}" loading="lazy" alt="Foto de obra" onclick="obFotoAbrir('${f.jid}','${f.fid}')">`).join('')}</div>` : ''}`}
     ${u && u.es_admin_obras ? `<div class="ob-peligro"><button class="ob-link red" onclick="obBorrarObra('${o.id}')">${iconoLucide('trash-2')} Eliminar esta obra</button></div>` : ''}`;
 }
 async function obToggleTarea(id, hecha) { try { obActualizar(await api('PUT', '/api/obras/tareas/' + id, { hecha })); obRender(); } catch (e) { showToast(e.message); } }
@@ -8040,7 +8041,127 @@ function renderObraFotoModal() {
   const v = state.obraFotoVer; if (!v) return '';
   return `<div class="modal-backdrop ob-lb" onclick="obFotoCerrar()"><img src="${obFotoUrl(v.jid, v.fid)}" alt="Foto de obra"><button class="ob-lb-x" aria-label="Cerrar">${iconoLucide('x')}</button></div>`;
 }
+/* ---- Remitos de obra ---- */
+state.obraTab = 'obra'; state.remitoForm = null; state.remitoVerId = null; state.remitoAccion = null;
+const RM_UNIDADES = ['u', 'm', 'kg', 'l', 'rollo', 'caja', 'par', 'juego'];
+const rmCodigo = n => 'R-' + String(n).padStart(4, '0');
+function obTab(t) { state.obraTab = t; obRender(); }
+function obChipRemito(e) { return `<span class="ob-estado ${e === 'firmado' ? 'ob-e-terminada' : e === 'anulado' ? 'ob-e-anulado' : 'ob-e-pausada'}">${e === 'firmado' ? 'Firmado' : e === 'anulado' ? 'Anulado' : 'Pendiente'}</span>`; }
+function renderObraRemitos() {
+  const rs = state.obraDet.remitos || [];
+  return `<div class="ob-sec"><h3>Remitos de entrega</h3><button class="btn btn-primary sm" onclick="rmNuevo()">${iconoLucide('plus')} Nuevo remito</button></div>
+    <div class="ob-jors">${rs.map(r => `<div class="ob-jor" onclick="rmVer('${r.id}')"><div class="ob-jor-f"><b class="ob-mono">${rmCodigo(r.numero)}</b><small>${obFecha(r.fecha, true)}</small></div>
+      <div class="ob-jor-b"><div class="ob-jor-t">${r.items.length} material${r.items.length === 1 ? '' : 'es'}</div><div class="ob-jor-s">${r.estado === 'firmado' ? 'Recibió: ' + escapeHtml(r.recibe_nombre) : r.estado === 'anulado' ? 'Anulado: ' + escapeHtml(r.anulado_motivo || '') : 'Sin firma todavía'}</div></div>
+      <div class="ob-jor-r">${obChipRemito(r.estado)}${r.estado === 'firmado' ? `<span class="ob-fotos-n" title="${r.enviado_ok ? 'Enviado a ' + escapeHtml(r.enviar_a || '') : 'No se envió por correo'}">${iconoLucide('send')}${r.enviado_ok ? 'Enviado' : 'Sin enviar'}</span>` : ''}</div></div>`).join('') || '<div class="empty-state">Todavía no hay remitos. Creá el primero con “Nuevo remito”.</div>'}</div>`;
+}
+function rmNuevo() {
+  state.remitoForm = { id: null, paso: 1, items: [{ material: '', cantidad: '', unidad: 'u' }], nombre: '', cedula: '', enviarA: state.obraDet.obra.cliente_correo || '', error: '', resultado: null, enviando: false };
+  state.modal = 'obra-remito'; render();
+}
+function rmFirmarPendiente(id) {
+  const r = state.obraDet.remitos.find(x => x.id === id);
+  state.remitoForm = { id, codigo: rmCodigo(r.numero), paso: 2, items: r.items, nombre: '', cedula: '', enviarA: r.enviar_a || state.obraDet.obra.cliente_correo || '', error: '', resultado: null, enviando: false };
+  state.modal = 'obra-remito'; render();
+}
+function rmLeer() {
+  const f = state.remitoForm; if (!f) return;
+  if (f.paso === 1) {
+    f.items = Array.from(document.querySelectorAll('.rm-row')).map(r => ({ material: r.querySelector('[data-k=material]').value, cantidad: r.querySelector('[data-k=cantidad]').value, unidad: r.querySelector('[data-k=unidad]').value }));
+  } else if (f.paso === 2) {
+    f.nombre = document.getElementById('rm-nombre').value; f.cedula = document.getElementById('rm-cedula').value; f.enviarA = document.getElementById('rm-correo').value;
+  }
+}
+function rmError(msg) { const e = document.getElementById('rm-err'); if (e) { e.textContent = msg; e.style.display = msg ? 'block' : 'none'; } }
+function rmAgregarItem() { rmLeer(); state.remitoForm.items.push({ material: '', cantidad: '', unidad: 'u' }); render(); setTimeout(() => { const l = document.querySelectorAll('.rm-row [data-k=material]'); if (l.length) l[l.length - 1].focus(); }, 40); }
+function rmQuitarItem(i) { rmLeer(); const f = state.remitoForm; f.items.splice(i, 1); if (!f.items.length) f.items.push({ material: '', cantidad: '', unidad: 'u' }); render(); }
+function rmCant(i, delta) { rmLeer(); const it = state.remitoForm.items[i]; const n = Math.max(0, (Number(String(it.cantidad).replace(',', '.')) || 0) + delta); it.cantidad = n ? String(n) : ''; render(); }
+function rmSiguiente() {
+  rmLeer(); const f = state.remitoForm;
+  if (f.paso === 1) {
+    const ok = f.items.filter(i => i.material.trim() || i.cantidad);
+    if (!ok.length) return rmError('Agregá al menos un material.');
+    for (const it of ok) { if (!it.material.trim()) return rmError('Hay una cantidad sin nombre de material.'); if (!(Number(String(it.cantidad).replace(',', '.')) > 0)) return rmError(`Falta la cantidad de “${it.material}”.`); }
+    f.items = ok;
+  }
+  if (f.paso === 2) {
+    if (!f.nombre.trim() || !f.cedula.trim()) return rmError('Completá el nombre y la cédula de quien recibe.');
+    if (f.enviarA.trim() && !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(f.enviarA.trim())) return rmError('El correo no es válido.');
+  }
+  f.paso++; render(); if (f.paso === 3) setTimeout(rmInitCanvas, 30);
+}
+function rmAtras() { rmLeer(); const f = state.remitoForm; f.paso = Math.max(f.id ? 2 : 1, f.paso - 1); render(); }
+function rmCancelar() { state.remitoForm = null; closeModal(); }
+let rmCtx = null, rmTrazo = false, rmDibujando = false;
+function rmInitCanvas() {
+  const c = document.getElementById('rm-canvas'); if (!c) return;
+  const rect = c.getBoundingClientRect(); c.width = Math.max(rect.width, 200) * 2; c.height = Math.max(rect.height, 100) * 2;
+  const ctx = c.getContext('2d'); ctx.scale(2, 2); ctx.lineWidth = 2.4; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#0F2A4D';
+  rmCtx = ctx; rmTrazo = false; let last = null;
+  const pos = e => { const r = c.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  c.onpointerdown = e => { e.preventDefault(); rmDibujando = true; last = pos(e); try { c.setPointerCapture(e.pointerId); } catch (x) {} };
+  c.onpointermove = e => { if (!rmDibujando || !last) return; e.preventDefault(); const p = pos(e); ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke(); last = p; rmTrazo = true; const h = document.getElementById('rm-hint'); if (h) h.style.display = 'none'; };
+  const fin = () => { rmDibujando = false; last = null; }; c.onpointerup = fin; c.onpointerleave = fin; c.onpointercancel = fin;
+}
+function rmBorrarFirma() { const c = document.getElementById('rm-canvas'); if (!c || !rmCtx) return; rmCtx.clearRect(0, 0, c.width, c.height); rmTrazo = false; const h = document.getElementById('rm-hint'); if (h) h.style.display = ''; }
+async function rmFirmar(dejarPendiente) {
+  const f = state.remitoForm; if (f.enviando) return;
+  const c = document.getElementById('rm-canvas');
+  if (!dejarPendiente && !rmTrazo) return rmError('Falta la firma: dibujala en el recuadro.');
+  f.enviando = true; document.querySelectorAll('.rm-acc button').forEach(b => b.disabled = true); rmError('');
+  const items = f.items.map(i => ({ material: i.material.trim(), cantidad: Number(String(i.cantidad).replace(',', '.')), unidad: i.unidad }));
+  try {
+    let d;
+    if (f.id) d = await api('POST', `/api/obras/remitos/${f.id}/firmar`, { nombre: f.nombre.trim(), cedula: f.cedula.trim(), firmaDataUrl: c.toDataURL('image/png'), enviarA: f.enviarA.trim() });
+    else d = await api('POST', `/api/obras/${state.obraId}/remitos`, dejarPendiente ? { items, enviarA: f.enviarA.trim() } : { items, enviarA: f.enviarA.trim(), nombre: f.nombre.trim(), cedula: f.cedula.trim(), firmaDataUrl: c.toDataURL('image/png') });
+    obActualizar(d); const r = d.remitos.find(x => x.id === d.remitoId);
+    f.resultado = { id: d.remitoId, codigo: rmCodigo(r.numero), pendiente: !!dejarPendiente, correo: d.correoEnviado, enviarA: f.enviarA.trim() }; f.paso = 4; f.enviando = false; render();
+  } catch (e) { f.enviando = false; document.querySelectorAll('.rm-acc button').forEach(b => b.disabled = false); rmError(e.message); }
+}
+function renderRemitoModal() {
+  const f = state.remitoForm; if (!f) return '';
+  const barra = `<div class="rm-steps">${[1, 2, 3, 4].map(n => `<i class="${n < f.paso ? 'd' : n === f.paso ? 'c' : ''}"></i>`).join('')}</div>`;
+  const err = `<div id="rm-err" class="rm-err" style="display:none" role="alert"></div>`;
+  const sugerencias = [...new Set((state.obraDet.remitos || []).flatMap(r => r.items.map(i => i.material)))].map(m => `<option value="${escapeHtml(m)}">`).join('');
+  let cuerpo = '';
+  if (f.paso === 1) cuerpo = `<h2>1 de 4 · Materiales</h2><p class="sub">Qué se entrega en esta visita.</p><datalist id="rm-sug">${sugerencias}</datalist>
+    ${f.items.map((it, i) => `<div class="rm-row"><input data-k="material" list="rm-sug" placeholder="Material (ej: Cable UTP Cat6)" value="${escapeHtml(it.material)}" maxlength="120">
+      <div class="rm-q"><button type="button" onclick="rmCant(${i},-1)" aria-label="Menos">−</button><input data-k="cantidad" inputmode="decimal" placeholder="0" value="${escapeHtml(String(it.cantidad))}"><button type="button" onclick="rmCant(${i},1)" aria-label="Más">+</button>
+      <select data-k="unidad">${RM_UNIDADES.map(u => `<option ${u === it.unidad ? 'selected' : ''}>${u}</option>`).join('')}</select><button type="button" class="rm-x" onclick="rmQuitarItem(${i})" aria-label="Quitar">${iconoLucide('trash-2')}</button></div></div>`).join('')}
+    <button type="button" class="btn btn-ghost sm" onclick="rmAgregarItem()">${iconoLucide('plus')} Agregar material</button>${err}
+    <div class="modal-actions rm-acc"><button type="button" class="btn btn-ghost" onclick="rmCancelar()">Cancelar</button><button type="button" class="btn btn-primary" onclick="rmSiguiente()">Siguiente</button></div>`;
+  else if (f.paso === 2) cuerpo = `<h2>2 de 4 · Quién recibe</h2><p class="sub">${f.id ? 'Remito ' + f.codigo : 'Datos de la persona que firma.'}</p>
+    <div class="field"><label>Nombre completo</label><input id="rm-nombre" value="${escapeHtml(f.nombre)}" maxlength="100" autocomplete="off"></div>
+    <div class="field"><label>Cédula</label><input id="rm-cedula" value="${escapeHtml(f.cedula)}" maxlength="20" inputmode="text" autocomplete="off"></div>
+    <div class="field"><label>Enviar copia en PDF a</label><input id="rm-correo" type="email" value="${escapeHtml(f.enviarA)}" placeholder="correo del cliente (opcional)"></div>${err}
+    <div class="modal-actions rm-acc"><button type="button" class="btn btn-ghost" onclick="${f.id ? 'rmCancelar()' : 'rmAtras()'}">${f.id ? 'Cancelar' : 'Atrás'}</button><button type="button" class="btn btn-primary" onclick="rmSiguiente()">Siguiente</button></div>`;
+  else if (f.paso === 3) cuerpo = `<h2>3 de 4 · Firma</h2><p class="sub">${escapeHtml(f.nombre)} firma con el dedo o el mouse.</p>
+    <div class="rm-sig"><canvas id="rm-canvas"></canvas><span id="rm-hint">Firmá acá</span></div>${err}
+    <div class="modal-actions rm-acc"><button type="button" class="btn btn-ghost" onclick="rmAtras()">Atrás</button><button type="button" class="btn btn-ghost" onclick="rmBorrarFirma()">Borrar</button>${f.id ? '' : `<button type="button" class="btn btn-ghost" onclick="rmFirmar(true)">Firmar después</button>`}<button type="button" class="btn btn-primary rm-ok" onclick="rmFirmar(false)">${iconoLucide('check')} Firmar</button></div>`;
+  else { const r = f.resultado; cuerpo = `<div class="rm-listo"><div class="rm-big">${iconoLucide('check')}</div><h2>${r.pendiente ? `Remito ${r.codigo} guardado` : `Remito ${r.codigo} firmado`}</h2>
+    <p class="sub">${r.pendiente ? 'Quedó pendiente de firma. Lo podés firmar después desde la lista.' : r.correo === true ? 'Se envió el PDF a ' + escapeHtml(r.enviarA) + '.' : r.correo === false ? 'Quedó firmado, pero no se pudo enviar el correo. Reintentá desde el detalle del remito.' : 'Quedó firmado (sin envío por correo).'}</p></div>
+    <div class="modal-actions">${r.pendiente ? '' : `<a class="btn btn-ghost" href="/api/obras/remitos/${r.id}/pdf">Descargar PDF</a>`}<button type="button" class="btn btn-primary" onclick="rmCancelar()">Listo</button></div>`; }
+  return `<div class="modal-backdrop"><div class="modal ob-modal">${barra}${cuerpo}</div></div>`;
+}
+function rmVer(id) { state.remitoVerId = id; state.remitoAccion = null; state.modal = 'obra-remito-ver'; render(); }
+function rmAccion(a) { state.remitoAccion = a; render(); }
+async function rmReenviar(id) { const v = document.getElementById('rm-re-correo').value.trim(); if (!/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(v)) return showToast('El correo no es válido.'); try { const d = await api('POST', `/api/obras/remitos/${id}/reenviar`, { enviarA: v }); obActualizar(d); state.remitoAccion = null; render(); showToast(d.correoEnviado ? 'Correo enviado.' : 'No se pudo enviar el correo. Reintentá en un rato.'); } catch (e) { showToast(e.message); } }
+async function rmAnular(id) { const m = document.getElementById('rm-motivo').value.trim(); if (!m) return showToast('Escribí el motivo.'); try { obActualizar(await api('POST', `/api/obras/remitos/${id}/anular`, { motivo: m })); state.remitoAccion = null; render(); showToast('Remito anulado.'); } catch (e) { showToast(e.message); } }
+function renderRemitoVerModal() {
+  const d = state.obraDet; const r = d && d.remitos.find(x => x.id === state.remitoVerId); if (!r) return '';
+  const a = state.remitoAccion;
+  return `<div class="modal-backdrop" onclick="if(event.target===this) closeModal()"><div class="modal ob-modal"><h2><span class="ob-mono">${rmCodigo(r.numero)}</span> ${obChipRemito(r.estado)}</h2>
+    <p class="sub">${obFecha(r.fecha)} · ${escapeHtml(d.obra.nombre)}</p>
+    <table class="rm-tabla"><tr><th>Material</th><th style="text-align:right">Cantidad</th></tr>${r.items.map(i => `<tr><td>${escapeHtml(i.material)}</td><td style="text-align:right">${String(i.cantidad).replace('.', ',')} ${escapeHtml(i.unidad)}</td></tr>`).join('')}</table>
+    ${r.estado === 'firmado' ? `<div class="ob-notas">Recibió <b>${escapeHtml(r.recibe_nombre)}</b> · C.I. ${escapeHtml(r.recibe_cedula)}<br>Firmado el ${new Date(r.firma_fecha).toLocaleString('es-UY')}<br>${r.enviado_ok ? 'Enviado a ' + escapeHtml(r.enviar_a) + ' el ' + new Date(r.enviado_fecha).toLocaleString('es-UY') : 'No se envió por correo' + (r.enviar_a ? ' (el último intento a ' + escapeHtml(r.enviar_a) + ' falló)' : '')}</div>` : ''}
+    ${r.estado === 'anulado' ? `<div class="ob-notas">Anulado: ${escapeHtml(r.anulado_motivo || '')}</div>` : ''}
+    ${a === 'reenviar' ? `<div class="field"><label>Enviar a</label><input id="rm-re-correo" type="email" value="${escapeHtml(r.enviar_a || d.obra.cliente_correo || '')}"></div><div class="modal-actions"><button class="btn btn-ghost" onclick="rmAccion(null)">Cancelar</button><button class="btn btn-primary" onclick="rmReenviar('${r.id}')">Enviar PDF</button></div>`
+    : a === 'anular' ? `<div class="field"><label>Motivo de la anulación</label><input id="rm-motivo" maxlength="300" placeholder="Ej: error de carga"></div><div class="modal-actions"><button class="btn btn-ghost" onclick="rmAccion(null)">Cancelar</button><button class="btn btn-primary" style="background:var(--stamp-red)" onclick="rmAnular('${r.id}')">Anular remito</button></div>`
+    : `<div class="modal-actions">${r.estado !== 'anulado' ? `<button class="btn btn-ghost" style="margin-right:auto;color:var(--stamp-red)" onclick="rmAccion('anular')">Anular</button>` : ''}<button class="btn btn-ghost" onclick="closeModal()">Cerrar</button>${r.estado === 'firmado' ? `<button class="btn btn-ghost" onclick="rmAccion('reenviar')">${iconoLucide('send')} Reenviar</button>` : ''}${r.estado === 'pendiente' ? `<button class="btn btn-primary" onclick="rmFirmarPendiente('${r.id}')">Firmar ahora</button>` : `<a class="btn btn-primary" href="/api/obras/remitos/${r.id}/pdf">PDF</a>`}</div>`}
+  </div></div>`;
+}
 function renderActiveModal() {
+  if (state.modal === 'obra-remito') return renderRemitoModal();
+  if (state.modal === 'obra-remito-ver') return renderRemitoVerModal();
   if (state.modal === 'obra-form') return renderObraFormModal();
   if (state.modal === 'obra-texto') return renderObraTextoModal();
   if (state.modal === 'obra-jornada') return renderJornadaFormModal();

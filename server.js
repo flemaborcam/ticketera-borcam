@@ -6321,7 +6321,7 @@ const OBRAS_ADMIN_EMAIL = (process.env.OBRAS_ADMIN_EMAIL || 'f.lema@borcam.com.u
 const OBRA_ESTADOS = ['planificada', 'en_curso', 'pausada', 'terminada'];
 const OBRA_ETAPAS_BASE = ['Canalización', 'Cableado', 'Montaje', 'Configuración y pruebas', 'Entrega'];
 const OBRA_MAX_FOTOS_JORNADA = 12;
-pool.query('alter table usuarios add column if not exists acceso_obras boolean not null default false')
+const MIGRA_OBRAS = pool.query('alter table usuarios add column if not exists acceso_obras boolean not null default false')
   .then(() => pool.query('alter table configuracion add column if not exists obras_admin_usuario_id uuid references usuarios(id) on delete set null'))
   .then(async () => {
     // Una sola vez: el administrador de Obras arranca siendo Federico y es el único con acceso.
@@ -6400,7 +6400,7 @@ function obraHoras(inicio, fin, horas) {
 const SQL_OBRA_RESUMEN = `
   select o.id, o.nombre, o.cliente_id, o.direccion, to_char(o.fecha_inicio,'YYYY-MM-DD') as fecha_inicio,
          to_char(o.fecha_fin_estimada,'YYYY-MM-DD') as fecha_fin_estimada, o.responsable_id, o.estado, o.notas, o.creado,
-         c.nombre as cliente_nombre,
+         c.nombre as cliente_nombre, coalesce(nullif(c.correo_informes,''), c.correo) as cliente_correo,
          nullif(trim(coalesce(u.nombre,'') || ' ' || coalesce(u.apellido,'')), '') as responsable_nombre,
          (select count(*)::int from obra_tareas t where t.obra_id = o.id) as total_tareas,
          (select count(*)::int from obra_tareas t where t.obra_id = o.id and t.hecha) as tareas_hechas,
@@ -6438,7 +6438,8 @@ async function obraDetalle(id) {
     return { ...e, tareas: ts, jornadas: js.length, horas: Math.round(js.reduce((s, j) => s + (j.horas || 0), 0) * 100) / 100,
       avance: ts.length ? Math.round((ts.filter(t => t.hecha).length * 100) / ts.length) : 0 };
   });
-  return { obra: obraConAvance(o), etapas: etapasOut, jornadas };
+  const remitos = (await pool.query(`select ${REMITO_COLS} from obra_remitos where obra_id=$1 order by numero desc`, [id])).rows;
+  return { obra: obraConAvance(o), etapas: etapasOut, jornadas, remitos };
 }
 app.get('/api/obras', OBRAS_ACC, rutaObras(async (req, res) => {
   const rows = (await pool.query(SQL_OBRA_RESUMEN + ' order by (o.estado = \'terminada\'), o.creado desc')).rows;
@@ -6479,7 +6480,8 @@ app.put('/api/obras/:id', OBRAS_ACC, rutaObras(async (req, res) => {
 app.delete('/api/obras/:id', requireStaff, requireObras, requireAdminObras, rutaObras(async (req, res) => {
   if (!esUuid(req.params.id)) return bad(res, 'Obra no encontrada.', 404);
   const js = (await pool.query('select fotos from obra_jornadas where obra_id=$1', [req.params.id])).rows;
-  const paths = js.flatMap(j => (j.fotos || []).map(f => f.path)).filter(Boolean);
+  const paths = js.flatMap(j => (j.fotos || []).map(f => f.path)).filter(Boolean)
+    .concat((await pool.query('select firma_path from obra_remitos where obra_id=$1 and firma_path is not null', [req.params.id])).rows.map(r => r.firma_path));
   if (paths.length) await eliminarArchivosStorage(paths).catch(e => console.error('No se pudieron borrar las fotos de la obra:', e.message));
   await pool.query('delete from obras where id=$1', [req.params.id]);
   ok(res, { ok: true });
@@ -6639,6 +6641,223 @@ app.get('/api/obras/jornadas/:jid/fotos/:fotoId/ver', OBRAS_ACC, async (req, res
     res.setHeader('Cache-Control', 'private, max-age=86400');
     res.send(Buffer.from(await up.arrayBuffer()));
   } catch (e) { bad(res, 'No se pudo cargar la foto.', 500); }
+});
+/* ---------------- Remitos de entrega de materiales (Obras) ----------------
+   Numerados por obra (R-0001…). Los firma quien recibe (nombre + cédula + firma dibujada), se genera el PDF
+   y se manda por correo al cliente. Un remito firmado no se edita: solo se anula. */
+const MIGRA_REMITOS = MIGRA_OBRAS.then(() => pool.query(`create table if not exists obra_remitos (
+  id uuid primary key default gen_random_uuid(),
+  obra_id uuid not null references obras(id) on delete cascade,
+  numero int not null,
+  fecha date not null default current_date,
+  items jsonb not null default '[]'::jsonb,
+  notas text not null default '',
+  estado text not null default 'pendiente',
+  recibe_nombre text, recibe_cedula text, firma_path text, firma_fecha timestamptz,
+  enviar_a text, enviado_fecha timestamptz, enviado_ok boolean,
+  anulado_motivo text, anulado_fecha timestamptz,
+  creado timestamptz not null default now(), creado_por text,
+  unique (obra_id, numero))`)).catch(e => console.error('No se pudo crear obra_remitos:', e.message));
+const REMITO_COLS = `id, obra_id, numero, to_char(fecha,'YYYY-MM-DD') as fecha, items, notas, estado, recibe_nombre, recibe_cedula, firma_fecha, enviar_a, enviado_fecha, enviado_ok, anulado_motivo, creado, creado_por`;
+const esCorreo = s => typeof s === 'string' && s.length <= 200 && /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(s.trim());
+const remitoCodigo = n => 'R-' + String(n).padStart(4, '0');
+function remitoItemsValidos(items) {
+  if (!Array.isArray(items) || !items.length) return { error: 'Agregá al menos un material.' };
+  if (items.length > 40) return { error: 'Máximo 40 materiales por remito.' };
+  const out = [];
+  for (const it of items) {
+    const material = String((it && it.material) || '').trim().slice(0, 120);
+    const cantidad = Number(String((it && it.cantidad) ?? '').replace(',', '.'));
+    const unidad = String((it && it.unidad) || 'u').trim().slice(0, 12) || 'u';
+    if (!material) return { error: 'Hay un material sin nombre.' };
+    if (!Number.isFinite(cantidad) || cantidad <= 0 || cantidad > 1000000) return { error: `La cantidad de “${material}” no es válida.` };
+    out.push({ material, cantidad: Math.round(cantidad * 100) / 100, unidad });
+  }
+  return { items: out };
+}
+// Revisa que el PNG de la firma esté bien armado (firma, CRC de cada bloque y datos descomprimibles).
+// Un PNG roto haría fallar la librería de PDF de forma asíncrona y tumbaría el servidor, por eso se
+// valida antes de guardarlo.
+const CRC_TABLA = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32Png(buf) { let c = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) c = CRC_TABLA[(c ^ buf[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function pngValido(buf) {
+  try {
+    if (buf.length < 57 || !buf.slice(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return false;
+    let pos = 8, idat = [], vistoIhdr = false, vistoIend = false, ancho = 0, alto = 0;
+    while (pos + 12 <= buf.length) {
+      const len = buf.readUInt32BE(pos), tipo = buf.slice(pos + 4, pos + 8).toString('latin1');
+      if (pos + 12 + len > buf.length) return false;
+      const datos = buf.slice(pos + 8, pos + 8 + len);
+      if (crc32Png(buf.slice(pos + 4, pos + 8 + len)) !== buf.readUInt32BE(pos + 8 + len)) return false;
+      if (tipo === 'IHDR') { if (pos !== 8 || len !== 13) return false; vistoIhdr = true; ancho = datos.readUInt32BE(0); alto = datos.readUInt32BE(4); }
+      else if (tipo === 'IDAT') idat.push(datos);
+      else if (tipo === 'IEND') { vistoIend = true; break; }
+      pos += 12 + len;
+    }
+    if (!vistoIhdr || !vistoIend || !idat.length || !ancho || !alto || ancho > 4000 || alto > 4000) return false;
+    require('zlib').inflateSync(Buffer.concat(idat));
+    return true;
+  } catch (e) { return false; }
+}
+function remitoFirmaValida(b) {
+  const nombre = String((b && b.nombre) || '').trim().slice(0, 100);
+  const cedula = String((b && b.cedula) || '').trim().slice(0, 20);
+  if (!nombre || !cedula) return { error: 'Falta el nombre o la cédula de quien recibe.' };
+  const m = String((b && b.firmaDataUrl) || '').match(/^data:image\/png;base64,(.+)$/);
+  if (!m) return { error: 'Falta la firma.' };
+  const buffer = Buffer.from(m[1], 'base64');
+  if (buffer.length > 1024 * 1024 || !pngValido(buffer)) return { error: 'La firma no es válida. Volvé a dibujarla.' };
+  return { nombre, cedula, buffer };
+}
+async function generarPdfRemito(remito, obra, cliente) {
+  let firmaBuf = null;
+  if (remito.firma_path) { try { firmaBuf = Buffer.from(await (await descargarArchivoStorage(remito.firma_path)).arrayBuffer()); } catch (e) { console.error('No se pudo bajar la firma del remito:', e.message); } }
+  return new Promise((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({ size: 'A4', margin: 0, bufferPages: true });
+      const chunks = []; doc.on('data', c => chunks.push(c)); doc.on('end', () => resolve(Buffer.concat(chunks))); doc.on('error', reject);
+      const M = 42, pageW = doc.page.width, contentW = pageW - M * 2, bottom = doc.page.height - 60;
+      const pie = () => doc.fontSize(7.5).fillColor('#999').font('Helvetica').text(BORCAM_PIE, M, doc.page.height - 34, { width: contentW, align: 'center' });
+      const franja = () => doc.rect(0, 0, pageW, 6).fill(BORCAM_NARANJA);
+      franja();
+      doc.fontSize(22).fillColor(BORCAM_AZUL).font('Helvetica-Bold').text('BORCAM', M, 30);
+      doc.fontSize(9).fillColor('#888').font('Helvetica-Oblique').text('Tu hogar a otra dimensión', M, 54);
+      doc.fontSize(15).fillColor(BORCAM_AZUL).font('Helvetica-Bold').text(`Remito ${remitoCodigo(remito.numero)}`, M, 30, { width: contentW, align: 'right' });
+      doc.fontSize(9).fillColor('#555').font('Helvetica').text(`Fecha: ${String(remito.fecha).split('-').reverse().join('/')}`, M, 52, { width: contentW, align: 'right' });
+      if (remito.estado === 'anulado') doc.fontSize(10).fillColor('#C43D3D').font('Helvetica-Bold').text('ANULADO', M, 66, { width: contentW, align: 'right' });
+      doc.moveTo(M, 84).lineTo(pageW - M, 84).strokeColor('#ddd').lineWidth(1).stroke();
+      doc.fontSize(9).fillColor('#777').font('Helvetica').text('OBRA', M, 98);
+      doc.fontSize(12).fillColor(BORCAM_AZUL).font('Helvetica-Bold').text(obra.nombre, M, 110, { width: contentW });
+      doc.fontSize(10).fillColor('#444').font('Helvetica');
+      if (cliente) doc.text(`Cliente: ${cliente}`, M, doc.y + 2, { width: contentW });
+      if (obra.direccion) doc.text(`Dirección: ${obra.direccion}`, M, doc.y + 1, { width: contentW });
+      doc.moveDown(1);
+      let y = doc.y + 6;
+      doc.rect(M, y, contentW, 22).fill(BORCAM_AZUL);
+      doc.fontSize(9).fillColor('#fff').font('Helvetica-Bold').text('MATERIAL', M + 10, y + 7).text('CANTIDAD', M, y + 7, { width: contentW - 10, align: 'right' });
+      y += 22;
+      (remito.items || []).forEach((it, i) => {
+        if (y + 22 > bottom - 140) { pie(); doc.addPage(); franja(); y = 34; }
+        if (i % 2 === 0) doc.rect(M, y, contentW, 22).fill('#F3F7FC');
+        doc.fontSize(10).fillColor('#222').font('Helvetica').text(it.material, M + 10, y + 6, { width: contentW - 120, lineBreak: false, ellipsis: true });
+        doc.text(`${String(it.cantidad).replace('.', ',')} ${it.unidad}`, M, y + 6, { width: contentW - 10, align: 'right' });
+        y += 22;
+      });
+      doc.moveTo(M, y).lineTo(pageW - M, y).strokeColor('#ddd').stroke();
+      if (remito.notas) { doc.fontSize(9).fillColor('#555').font('Helvetica-Oblique').text(`Notas: ${remito.notas}`, M, y + 10, { width: contentW }); y = doc.y; }
+      y = Math.max(y + 30, 0);
+      if (y + 130 > bottom) { pie(); doc.addPage(); franja(); y = 40; }
+      doc.fontSize(9).fillColor('#777').font('Helvetica').text('RECIBIDO POR', M, y);
+      if (firmaBuf) { try { doc.image(firmaBuf, M, y + 14, { fit: [200, 70] }); } catch (e) {} }
+      doc.moveTo(M, y + 88).lineTo(M + 230, y + 88).strokeColor('#999').stroke();
+      doc.fontSize(10).fillColor('#222').font('Helvetica-Bold').text(remito.recibe_nombre || 'Sin firmar', M, y + 92, { width: 260 });
+      doc.fontSize(9).font('Helvetica').fillColor('#555');
+      if (remito.recibe_cedula) doc.text(`C.I.: ${remito.recibe_cedula}`, M, doc.y);
+      if (remito.firma_fecha) doc.text(`Firmado digitalmente el ${new Date(remito.firma_fecha).toLocaleString('es-UY', { timeZone: 'America/Montevideo' })}`, M, doc.y + 2);
+      else doc.fillColor('#B3811C').text('Pendiente de firma', M, doc.y);
+      pie();
+      doc.end();
+    } catch (e) { reject(e); }
+  });
+}
+async function datosRemito(rid) {
+  const r = (await pool.query(`select ${REMITO_COLS}, firma_path from obra_remitos where id=$1`, [rid])).rows[0];
+  if (!r) return null;
+  const obra = (await pool.query(`select o.id, o.nombre, o.direccion, c.nombre as cliente_nombre, coalesce(nullif(c.correo_informes,''), c.correo) as cliente_correo from obras o left join clientes c on c.id=o.cliente_id where o.id=$1`, [r.obra_id])).rows[0];
+  return { remito: r, obra };
+}
+async function enviarRemitoPorCorreo(rid, destino) {
+  const d = await datosRemito(rid); if (!d) return false;
+  let ok = false;
+  try {
+    const pdf = await generarPdfRemito(d.remito, d.obra, d.obra.cliente_nombre);
+    const cod = remitoCodigo(d.remito.numero);
+    const firmado = d.remito.recibe_nombre ? `firmado por ${d.remito.recibe_nombre} el ${new Date(d.remito.firma_fecha).toLocaleDateString('es-UY', { timeZone: 'America/Montevideo' })}` : '';
+    ok = await enviarEmailReal({ to: destino, subject: `Remito de entrega ${cod} — ${d.obra.nombre}`,
+      text: `Hola,\n\nAdjuntamos el remito de materiales entregados en la obra "${d.obra.nombre}"${firmado ? ', ' + firmado : ''}.\n\nSaludos,\nBorcam — Tu hogar a otra dimensión`,
+      html: `<p>Hola,</p><p>Adjuntamos el remito de materiales entregados en la obra <b>${escapeHtmlServer(d.obra.nombre)}</b>${firmado ? ', ' + escapeHtmlServer(firmado) : ''}.</p><p>Saludos,<br>Borcam — <i>Tu hogar a otra dimensión</i></p>`,
+      attachments: [{ filename: `${cod}.pdf`, content: pdf, contentType: 'application/pdf' }] });
+  } catch (e) { console.error('No se pudo armar/enviar el remito:', e.message); }
+  await pool.query('update obra_remitos set enviar_a=$1, enviado_ok=$2, enviado_fecha=case when $2 then now() else enviado_fecha end where id=$3', [destino, !!ok, rid]);
+  return !!ok;
+}
+function escapeHtmlServer(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+async function firmarRemitoDb(rid, f, userId) {
+  const path = `obras/remitos/${rid}-${crypto.randomUUID()}.png`;
+  await subirArchivoStorage(path, f.buffer, 'image/png');
+  const r = await pool.query(`update obra_remitos set estado='firmado', recibe_nombre=$1, recibe_cedula=$2, firma_path=$3, firma_fecha=now() where id=$4 and estado='pendiente' returning id`, [f.nombre, f.cedula, path, rid]);
+  if (!r.rows[0]) { await eliminarArchivosStorage([path]).catch(() => {}); return false; }
+  return true;
+}
+async function respuestaRemito(res, obraId, extra) { const d = await obraDetalle(obraId); ok(res, { ...d, ...extra }); }
+app.post('/api/obras/:id/remitos', OBRAS_ACC, rutaObras(async (req, res) => {
+  if (!esUuid(req.params.id)) return bad(res, 'Obra no encontrada.', 404);
+  const o = (await pool.query('select id from obras where id=$1', [req.params.id])).rows[0];
+  if (!o) return bad(res, 'Obra no encontrada.', 404);
+  const b = req.body || {};
+  const it = remitoItemsValidos(b.items); if (it.error) return bad(res, it.error);
+  if (b.fecha && !esFechaISO(b.fecha)) return bad(res, 'Fecha inválida.');
+  const enviarA = String(b.enviarA || '').trim();
+  if (enviarA && !esCorreo(enviarA)) return bad(res, 'El correo del cliente no es válido.');
+  let firma = null;
+  if (b.firmaDataUrl) { firma = remitoFirmaValida({ nombre: b.nombre, cedula: b.cedula, firmaDataUrl: b.firmaDataUrl }); if (firma.error) return bad(res, firma.error); }
+  const staff = (await pool.query('select nombre, apellido from usuarios where id=$1', [req.session.userId])).rows[0];
+  let rid = null;
+  for (let intento = 0; intento < 4 && !rid; intento++) {
+    try {
+      const r = await pool.query(`insert into obra_remitos (obra_id, numero, fecha, items, notas, enviar_a, creado_por)
+        values ($1, (select coalesce(max(numero),0)+1 from obra_remitos where obra_id=$1), coalesce($2::date, current_date), $3, $4, $5, $6) returning id`,
+        [o.id, b.fecha || null, JSON.stringify(it.items), String(b.notas || '').trim().slice(0, 500), enviarA || null, staff ? `${staff.nombre} ${staff.apellido}` : null]);
+      rid = r.rows[0].id;
+    } catch (e) { if (e.code !== '23505') throw e; }
+  }
+  if (!rid) return bad(res, 'No se pudo numerar el remito, probá de nuevo.', 500);
+  let correoEnviado = null;
+  if (firma) {
+    try { await firmarRemitoDb(rid, firma, req.session.userId); }
+    catch (e) { await pool.query('delete from obra_remitos where id=$1', [rid]); return bad(res, 'No se pudo guardar la firma: ' + e.message, 500); }
+    if (enviarA) correoEnviado = await enviarRemitoPorCorreo(rid, enviarA);
+  }
+  await respuestaRemito(res, o.id, { remitoId: rid, correoEnviado });
+}));
+async function remitoPorId(rid) { return esUuid(rid) ? (await pool.query('select id, obra_id, estado, numero from obra_remitos where id=$1', [rid])).rows[0] : null; }
+app.post('/api/obras/remitos/:rid/firmar', OBRAS_ACC, rutaObras(async (req, res) => {
+  const r = await remitoPorId(req.params.rid); if (!r) return bad(res, 'Remito no encontrado.', 404);
+  if (r.estado !== 'pendiente') return bad(res, r.estado === 'firmado' ? 'Este remito ya está firmado.' : 'Este remito está anulado.', 409);
+  const f = remitoFirmaValida(req.body); if (f.error) return bad(res, f.error);
+  const enviarA = String((req.body || {}).enviarA || '').trim();
+  if (enviarA && !esCorreo(enviarA)) return bad(res, 'El correo del cliente no es válido.');
+  let hecho;
+  try { hecho = await firmarRemitoDb(r.id, f, req.session.userId); } catch (e) { return bad(res, 'No se pudo guardar la firma: ' + e.message, 500); }
+  if (!hecho) return bad(res, 'Este remito ya fue firmado o anulado.', 409);
+  const correoEnviado = enviarA ? await enviarRemitoPorCorreo(r.id, enviarA) : null;
+  await respuestaRemito(res, r.obra_id, { remitoId: r.id, correoEnviado });
+}));
+app.post('/api/obras/remitos/:rid/anular', OBRAS_ACC, rutaObras(async (req, res) => {
+  const r = await remitoPorId(req.params.rid); if (!r) return bad(res, 'Remito no encontrado.', 404);
+  const motivo = String((req.body || {}).motivo || '').trim().slice(0, 300);
+  if (!motivo) return bad(res, 'Escribí el motivo de la anulación.');
+  if (r.estado === 'anulado') return bad(res, 'Ya está anulado.', 409);
+  await pool.query(`update obra_remitos set estado='anulado', anulado_motivo=$1, anulado_fecha=now() where id=$2`, [motivo, r.id]);
+  await respuestaRemito(res, r.obra_id, {});
+}));
+app.post('/api/obras/remitos/:rid/reenviar', OBRAS_ACC, rutaObras(async (req, res) => {
+  const r = await remitoPorId(req.params.rid); if (!r) return bad(res, 'Remito no encontrado.', 404);
+  if (r.estado !== 'firmado') return bad(res, 'Solo se envían remitos firmados.', 409);
+  const enviarA = String((req.body || {}).enviarA || '').trim();
+  if (!esCorreo(enviarA)) return bad(res, 'El correo no es válido.');
+  const correoEnviado = await enviarRemitoPorCorreo(r.id, enviarA);
+  await respuestaRemito(res, r.obra_id, { remitoId: r.id, correoEnviado });
+}));
+app.get('/api/obras/remitos/:rid/pdf', OBRAS_ACC, async (req, res) => {
+  try {
+    const d = esUuid(req.params.rid) ? await datosRemito(req.params.rid) : null;
+    if (!d) return bad(res, 'Remito no encontrado.', 404);
+    const pdf = await generarPdfRemito(d.remito, d.obra, d.obra.cliente_nombre);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${remitoCodigo(d.remito.numero)}.pdf"`);
+    res.send(pdf);
+  } catch (e) { console.error('PDF remito:', e.message); bad(res, 'No se pudo generar el PDF.', 500); }
 });
 app.get('*', (req, res) => {
   if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'No encontrado' });
