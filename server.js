@@ -174,7 +174,14 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL && process.env.DATABASE_URL.includes('localhost')
     ? false
-    : { rejectUnauthorized: false }
+    : { rejectUnauthorized: false },
+  // Límite de conexiones propio (fix 12/12/2026): el pooler de Supabase corta con "max clients reached,
+  // pool_size: 15" si el servidor abre demasiadas a la vez (sobre todo cuando en un redeploy conviven dos
+  // instancias unos segundos). Con 5 por instancia quedamos holgados. Las inactivas se cierran a los 30 s
+  // y, si no hay conexión libre en 10 s, la consulta falla con error en vez de quedar colgada.
+  max: 5,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000
 });
 // Supabase (y cualquier Postgres) puede cerrar de vez en cuando una conexión que el pool tenía
 // reutilizable "en reposo" (es normal, no es un error del sistema). Cuando eso pasa, "pg" avisa con
@@ -182,9 +189,8 @@ const pool = new Pool({
 // y apaga TODO el servidor (por eso Render mandaba el aviso de "Exited with status 1"). Con este
 // listener simplemente lo logueamos y el pool abre una conexión nueva sola la próxima vez que la
 // necesita, sin voltear el servicio.
-pool.on('error', (err) => {
-  console.error('Error en una conexión inactiva del pool de la base de datos (no fatal, el servidor sigue funcionando):', err.message);
-});
+// (Incluye el "terminating connection due to administrator command" que manda Supabase al reiniciar.)
+pool.on('error', (err) => console.warn('Conexión inactiva cerrada por la base:', err.message));
 // Salvavidas general: si en algún otro lugar del código queda una promesa sin capturar, se loguea
 // en vez de apagar el servidor entero (igual que arriba, pero para cualquier otro caso, no solo la
 // base de datos).
@@ -4933,7 +4939,7 @@ async function tgEditarMensaje(chatId, messageId, texto) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token || !chatId || !messageId) return;
   try {
-    await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
+    await telegramFetch(`https://api.telegram.org/bot${token}/editMessageText`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, message_id: Number(messageId), text: texto, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: { inline_keyboard: [] } })
     });
@@ -5005,7 +5011,7 @@ async function procesarCallbackInsumo(cb) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   async function responder(texto, alerta) {
     try {
-      await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ callback_query_id: cb.id, text: texto, show_alert: !!alerta }) });
+      await telegramFetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ callback_query_id: cb.id, text: texto, show_alert: !!alerta }) });
     } catch (e) { console.error('[insumos] answerCallbackQuery:', e.message); }
   }
   const m = (cb.data || '').match(/^ins:(a|r|ret):(\d+)$/);
@@ -5188,11 +5194,37 @@ app.post('/insumo/:token', async (req, res) => {
 });
 
 /* ---------------- Notificaciones a Telegram ---------------- */
+// Reemplazo de fetch para TODAS las llamadas a api.telegram.org (fix 12/12/2026). Render registraba
+// unas 25 veces por día un "fetch failed" sin más datos: eran cortes de red puntuales hacia Telegram.
+// Ahora: cada intento tiene un tope de 15 s (mayor que el timeout=0 que usa getUpdates; si algún día
+// se usa long polling, ese timeout tiene que quedar por debajo de TELEGRAM_TIMEOUT_MS), si falla la
+// red se reintenta una sola vez a los 2 s, y el error final incluye la causa real (ECONNRESET,
+// ETIMEDOUT, ENOTFOUND, etc.). Solo reintenta errores de red/tiempo: si Telegram contestó (aunque sea
+// con error), se devuelve esa respuesta tal cual, como hacía fetch. Nunca se loguea la URL porque
+// lleva el token del bot.
+const TELEGRAM_TIMEOUT_MS = 15000;
+async function telegramFetch(url, opciones) {
+  const metodo = String(url).split('?')[0].split('/').pop() || 'Telegram';
+  let ultimoError = null;
+  for (let intento = 1; intento <= 2; intento++) {
+    try {
+      return await fetch(url, { ...(opciones || {}), signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS) });
+    } catch (err) {
+      ultimoError = err;
+      if (intento === 1) await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+  const err = ultimoError || {};
+  const causa = err.cause
+    ? `${err.cause.code || 'sin código'} - ${err.cause.message || 'sin detalle'}`
+    : (err.name === 'TimeoutError' ? `sin respuesta en ${TELEGRAM_TIMEOUT_MS / 1000} s` : 'sin causa informada');
+  throw new Error(`Telegram ${metodo} falló tras 2 intentos: ${err.message || 'error desconocido'} (causa: ${causa})`);
+}
 async function enviarTelegramForzado(chatId, texto, threadId, replyMarkup) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) throw new Error('Falta configurar TELEGRAM_BOT_TOKEN en el servidor.');
   if (!chatId) throw new Error('Falta el Chat ID del grupo de Telegram.');
-  const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+  const r = await telegramFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chat_id: chatId, text: texto, parse_mode: 'HTML', disable_web_page_preview: true, ...(threadId ? { message_thread_id: threadId } : {}), ...(replyMarkup ? { reply_markup: replyMarkup } : {}) })
   });
@@ -5230,11 +5262,11 @@ async function actualizarBotonTomarEnGrupo(ticketId, staffNombreCompleto) {
     const filas = (await pool.query('select chat_id, message_id from telegram_notificaciones_ticket where ticket_id=$1 and es_grupo=true', [ticketId])).rows;
     for (const f of filas) {
       try {
-        await fetch(`https://api.telegram.org/bot${token}/editMessageReplyMarkup`, {
+        await telegramFetch(`https://api.telegram.org/bot${token}/editMessageReplyMarkup`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: f.chat_id, message_id: f.message_id, reply_markup: { inline_keyboard: [] } })
         });
-        await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        await telegramFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: f.chat_id, text: `✅ Tomado por ${staffNombreCompleto}.`, reply_to_message_id: f.message_id })
         });
@@ -5260,7 +5292,7 @@ async function crearTemaTelegramParaTicket(chatId, numero, asunto) {
   if (!token || !chatId) return null;
   try {
     const nombre = `${numero} · ${asunto}`.slice(0, 128);
-    const r = await fetch(`https://api.telegram.org/bot${token}/createForumTopic`, {
+    const r = await telegramFetch(`https://api.telegram.org/bot${token}/createForumTopic`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, name: nombre })
     });
@@ -5287,7 +5319,7 @@ async function enviarTelegramA(chatId, texto) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token || !chatId) return false;
   try {
-    const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const r = await telegramFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, text: texto, parse_mode: 'HTML', disable_web_page_preview: true })
     });
@@ -5301,7 +5333,7 @@ async function enviarTelegramARegistrado(chatId, texto, ticketId, extra) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token || !chatId) return false;
   try {
-    const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    const r = await telegramFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, text: texto, parse_mode: 'HTML', disable_web_page_preview: true, ...(extra || {}) })
     });
@@ -5355,7 +5387,7 @@ async function procesarCallbackTomarTicket(cb) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   async function responder(texto, showAlert) {
     try {
-      await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+      await telegramFetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ callback_query_id: cb.id, text: texto, show_alert: !!showAlert })
       });
@@ -5404,7 +5436,7 @@ async function revisarTelegramUpdates() {
     // ningún update real de Telegram, así que Telegram nunca confirmaba nada y reenviaba para
     // siempre el mismo lote de mensajes viejos sin procesar.
     const offset = (Number(c.telegram_ultimo_update_id) || 0) + 1;
-    const r = await fetch(`https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&timeout=0`);
+    const r = await telegramFetch(`https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&timeout=0`);
     const data = await r.json();
     console.log(`[DIAGNOSTICO] offset usado=${offset}, guardado_en_bd=${c.telegram_ultimo_update_id}, cantidad_recibida=${data.result ? data.result.length : 0}, ids_recibidos=${data.result ? data.result.map(u => u.update_id).join(',') : '-'}`);
     if (!data.ok || !data.result || !data.result.length) return;
@@ -6273,6 +6305,11 @@ setTimeout(revisarContratosMantenimiento, 40000);
 setInterval(revisarContratosMantenimiento, 30 * 60 * 1000);
 // Red de seguridad: si un turno de mantenimiento se marcó como realizado y nadie mandó la orden a
 // mano dentro de las 2 horas, se manda sola — así nunca queda un cliente sin recibirla por olvido.
+// Fix 12/12/2026: antes el contador sumaba todos los pendientes aunque el envío fallara (por ejemplo,
+// clientes sin correo cargado), así que el log decía "mandadas" cuando no había salido ninguna. Ahora
+// cuenta solo los envíos que salieron, y los turnos salteados por falta de correo se avisan UNA sola
+// vez (por arranque del servidor) en vez de cada 30 minutos.
+const turnosSinCorreoYaAvisados = new Set();
 async function revisarOrdenesMantenimientoPendientes() {
   try {
     const pendientes = (await pool.query(
@@ -6281,10 +6318,24 @@ async function revisarOrdenesMantenimientoPendientes() {
          and orden_mantenimiento_enviada=false
          and firma_fecha is not null and firma_fecha < now() - interval '2 hours'`
     )).rows;
+    let enviadas = 0;
     for (const s of pendientes) {
-      await enviarOrdenMantenimientoPorCorreo(s.id).catch(e => console.error(`No se pudo mandar automáticamente la orden de mantenimiento del turno ${s.id}:`, e.message));
+      try {
+        await enviarOrdenMantenimientoPorCorreo(s.id);
+        enviadas++;
+        turnosSinCorreoYaAvisados.delete(String(s.id));
+      } catch (e) {
+        if (e.message === 'El cliente no tiene un correo cargado.') {
+          if (!turnosSinCorreoYaAvisados.has(String(s.id))) {
+            turnosSinCorreoYaAvisados.add(String(s.id));
+            console.warn(`Orden de mantenimiento del turno ${s.id} salteada: el cliente no tiene correo cargado (no se vuelve a avisar hasta que se cargue o se reinicie el servidor).`);
+          }
+        } else {
+          console.error(`No se pudo mandar automáticamente la orden de mantenimiento del turno ${s.id}:`, e.message);
+        }
+      }
     }
-    if (pendientes.length) console.log(`Órdenes de mantenimiento mandadas automáticamente (respaldo 2hs): ${pendientes.length}`);
+    if (enviadas) console.log(`Órdenes de mantenimiento mandadas automáticamente (respaldo 2hs): ${enviadas}`);
   } catch (e) { console.error('Error revisando órdenes de mantenimiento pendientes de enviar:', e.message); }
 }
 setTimeout(revisarOrdenesMantenimientoPendientes, 45000);
