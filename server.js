@@ -3392,7 +3392,7 @@ app.get('/api/reportes', requireStaff, requireSuperadmin, async (req, res) => {
   } catch (e) { bad(res, 'No se pudo armar el reporte: ' + e.message); }
 });
 app.get('/api/usuarios', requireStaff, async (req, res) => {
-  const usuarios = (await pool.query('select id,nombre,apellido,telefono,email,cargo,es_superadmin,foto_path,acceso_obras from usuarios order by nombre')).rows;
+  const usuarios = (await pool.query('select id,nombre,apellido,telefono,email,cargo,es_superadmin,foto_path,acceso_obras,(telegram_chat_id is not null) as tiene_telegram from usuarios order by nombre')).rows;
   // Quién tiene acceso a Obras solo lo ve el administrador de Obras (es quien lo reparte).
   if (!(await esAdminObras(req.session.userId))) usuarios.forEach(u => { delete u.acceso_obras; });
   ok(res, usuarios);
@@ -5297,13 +5297,13 @@ async function enviarTelegramA(chatId, texto) {
 }
 // Igual que enviarTelegramA, pero además recuerda a qué ticket corresponde ese mensaje puntual,
 // para que si el técnico lo responde citándolo (Responder), el sistema sepa a qué ticket se refiere.
-async function enviarTelegramARegistrado(chatId, texto, ticketId) {
+async function enviarTelegramARegistrado(chatId, texto, ticketId, extra) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token || !chatId) return false;
   try {
     const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text: texto, parse_mode: 'HTML', disable_web_page_preview: true })
+      body: JSON.stringify({ chat_id: chatId, text: texto, parse_mode: 'HTML', disable_web_page_preview: true, ...(extra || {}) })
     });
     const data = await r.json();
     if (data.ok && data.result && ticketId) {
@@ -6439,10 +6439,319 @@ async function obraDetalle(id) {
       avance: ts.length ? Math.round((ts.filter(t => t.hecha).length * 100) / ts.length) : 0 };
   });
   const remitos = (await pool.query(`select ${REMITO_COLS} from obra_remitos where obra_id=$1 order by numero desc`, [id])).rows;
-  return { obra: obraConAvance(o), etapas: etapasOut, jornadas, remitos };
+  const previstas = (await pool.query(`select id, to_char(fecha,'YYYY-MM-DD') as fecha, personas, jornada_id from obra_jornadas_previstas where obra_id=$1 order by fecha`, [id])).rows;
+  return { obra: obraConAvance(o), etapas: etapasOut, jornadas, remitos, previstas };
 }
+/* ---------------- Obras: seguimiento automático de partes ----------------
+   Jornadas previstas (qué día va quién) + avisos por Telegram a quien debe el parte, escalada al responsable
+   de la obra y resumen diario para el administrador de Obras. Quien no es superadmin (instaladores) solo ve las
+   obras donde es responsable o figura en alguna jornada prevista, y solo puede cargar partes, tildar tareas y
+   hacer remitos; todo lo demás es de gestión. */
+const MIGRA_PREVISTAS = MIGRA_OBRAS.then(() => pool.query(`create table if not exists obra_jornadas_previstas (
+  id uuid primary key default gen_random_uuid(),
+  obra_id uuid not null references obras(id) on delete cascade,
+  fecha date not null,
+  personas jsonb not null default '[]'::jsonb,
+  jornada_id uuid references obra_jornadas(id) on delete set null,
+  aviso_cierre_at timestamptz, aviso_noche_at timestamptz, aviso_manana_at timestamptz, aviso_escala_at timestamptz,
+  creado timestamptz not null default now(),
+  unique (obra_id, fecha))`))
+  .then(() => pool.query('alter table configuracion add column if not exists obras_resumen_ultimo date'))
+  .then(() => pool.query('alter table configuracion add column if not exists obras_partes_desde date'))
+  .catch(e => console.error('No se pudo migrar jornadas previstas:', e.message));
+function ahoraMontevideo() {
+  const p = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Montevideo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date());
+  const g = t => p.find(x => x.type === t).value;
+  const fecha = `${g('year')}-${g('month')}-${g('day')}`, min = Number(g('hour')) * 60 + Number(g('minute'));
+  return { fecha, min, key: claveFechaMin(fecha, min) };
+}
+function claveFechaMin(f, min) { const [y, m, d] = f.split('-').map(Number); return Date.UTC(y, m - 1, d) / 60000 + min; }
+function sumaDiasFecha(f, n) { const [y, m, d] = f.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10); }
+const OBRAS_HORA_CIERRE = 17 * 60 + 30, OBRAS_HORA_NOCHE = 19 * 60, OBRAS_HORA_MANANA = 8 * 60, OBRAS_HORA_ESCALA = 10 * 60, OBRAS_HORA_RESUMEN = 9 * 60, OBRAS_DIAS_SIN_MOVIMIENTO = 5;
+/* Visibilidad y permisos dentro de Obras */
+const R_UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const OBRAS_PERMITIDO_NO_GESTOR = [
+  ['POST', new RegExp(`^/${R_UUID}/jornadas$`, 'i')], ['PUT', new RegExp(`^/jornadas/${R_UUID}$`, 'i')], ['DELETE', new RegExp(`^/jornadas/${R_UUID}$`, 'i')],
+  ['POST', new RegExp(`^/jornadas/${R_UUID}/fotos$`, 'i')], ['DELETE', new RegExp(`^/jornadas/${R_UUID}/fotos/[^/]+$`, 'i')],
+  ['POST', new RegExp(`^/${R_UUID}/remitos$`, 'i')], ['POST', new RegExp(`^/remitos/${R_UUID}/(firmar|anular|reenviar)$`, 'i')],
+  ['PUT', new RegExp(`^/tareas/${R_UUID}$`, 'i')], ['POST', /^\/parte-dia$/]
+];
+const OBRAS_TABLA_RECURSO = { etapas: 'obra_etapas', tareas: 'obra_tareas', jornadas: 'obra_jornadas', remitos: 'obra_remitos', previstas: 'obra_jornadas_previstas' };
+async function obraIdDeRuta(path) {
+  const seg = path.split('/').filter(Boolean);
+  if (!seg.length || ['pendientes', 'parte-dia', 'agenda'].includes(seg[0])) return null;
+  if (OBRAS_TABLA_RECURSO[seg[0]]) { if (!esUuid(seg[1])) return undefined; const r = (await pool.query(`select obra_id from ${OBRAS_TABLA_RECURSO[seg[0]]} where id=$1`, [seg[1]])).rows[0]; return r ? r.obra_id : undefined; }
+  return esUuid(seg[0]) ? seg[0] : undefined;
+}
+const SQL_OBRA_VISIBLE = `(o.estado <> 'terminada' or o.responsable_id = $1)`;
+function obrasContexto(req, res, next) {
+  requireStaff(req, res, () => requireObras(req, res, async () => {
+    try {
+      const u = (await pool.query('select id, es_superadmin from usuarios where id=$1', [req.session.userId])).rows[0];
+      req.obrasCtx = { userId: u.id, gestor: !!u.es_superadmin };
+      if (req.obrasCtx.gestor) return next();
+      if (req.method !== 'GET') {
+        const ok = OBRAS_PERMITIDO_NO_GESTOR.some(([m, re]) => m === req.method && re.test(req.path));
+        if (!ok) return bad(res, 'No tenés permiso para hacer esto en Obras.', 403);
+        if (req.method === 'PUT' && /^\/tareas\//.test(req.path) && Object.keys(req.body || {}).some(k => k !== 'hecha')) return bad(res, 'No tenés permiso para editar tareas.', 403);
+      }
+      const obraId = await obraIdDeRuta(req.path);
+      if (obraId) {
+        const v = (await pool.query(`select 1 from obras o where o.id=$2 and ${SQL_OBRA_VISIBLE}`, [u.id, obraId])).rows[0];
+        if (!v) return bad(res, 'No tenés acceso a esta obra.', 403);
+      }
+      next();
+    } catch (e) { console.error('Obras permisos:', e.message); bad(res, 'Error validando permisos.', 500); }
+  }));
+}
+app.use('/api/obras', obrasContexto);
+/* Alcance de la cotización → etapas y tareas */
+const normTxt = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+function parsearAlcance(texto) {
+  const lineas = String(texto || '').split(/\r?\n/).map(l => l.replace(/^[\s\-*•·]+/, '').trim()).filter(Boolean).slice(0, 300);
+  const etapas = []; let actual = null;
+  const esEtapa = l => { const sinDos = l.replace(/:$/, '').trim(); return sinDos.length <= 60 && /[A-ZÁÉÍÓÚÑ]/.test(sinDos) && sinDos === sinDos.toUpperCase(); };
+  for (const l of lineas) {
+    if (esEtapa(l)) { const n = l.replace(/:$/, '').trim(); const nombre = n.charAt(0) + n.slice(1).toLowerCase(); actual = { nombre, tareas: [] }; etapas.push(actual); }
+    else { if (!actual) { actual = { nombre: 'General', tareas: [] }; etapas.push(actual); } actual.tareas.push(l.slice(0, 300)); }
+  }
+  return etapas;
+}
+async function aplicarAlcance(obraId, texto, limpiarVacias) {
+  const parsed = parsearAlcance(texto); let nEtapas = 0, nTareas = 0;
+  const existentes = (await pool.query('select id, nombre from obra_etapas where obra_id=$1', [obraId])).rows;
+  const usadas = new Set();
+  for (const e of parsed) {
+    let et = existentes.find(x => normTxt(x.nombre) === normTxt(e.nombre));
+    if (!et) {
+      const orden = (await pool.query('select coalesce(max(orden),0)+1 as n from obra_etapas where obra_id=$1', [obraId])).rows[0].n;
+      et = (await pool.query('insert into obra_etapas (obra_id, orden, nombre) values ($1,$2,$3) returning id, nombre', [obraId, orden, e.nombre])).rows[0]; existentes.push(et); nEtapas++;
+    }
+    usadas.add(String(et.id));
+    const ya = new Set((await pool.query('select texto from obra_tareas where etapa_id=$1', [et.id])).rows.map(r => normTxt(r.texto)));
+    let orden = (await pool.query('select coalesce(max(orden),0) as n from obra_tareas where etapa_id=$1', [et.id])).rows[0].n;
+    for (const t of e.tareas) { if (ya.has(normTxt(t))) continue; ya.add(normTxt(t)); await pool.query('insert into obra_tareas (etapa_id, obra_id, orden, texto) values ($1,$2,$3,$4)', [et.id, obraId, ++orden, t]); nTareas++; }
+  }
+  if (limpiarVacias) await pool.query(`delete from obra_etapas e where e.obra_id=$1 and not (e.id = any($2::uuid[])) and not exists (select 1 from obra_tareas t where t.etapa_id=e.id) and not exists (select 1 from obra_jornadas j where j.etapa_id=e.id)`, [obraId, [...usadas]]);
+  return { etapas: nEtapas, tareas: nTareas };
+}
+app.post('/api/obras/:id/alcance', OBRAS_ACC, rutaObras(async (req, res) => {
+  if (!esUuid(req.params.id)) return bad(res, 'Obra no encontrada.', 404);
+  if (!(await pool.query('select 1 from obras where id=$1', [req.params.id])).rows[0]) return bad(res, 'Obra no encontrada.', 404);
+  const texto = String((req.body || {}).texto || '');
+  if (!parsearAlcance(texto).length) return bad(res, 'Pegá al menos una línea del alcance.');
+  const r = await aplicarAlcance(req.params.id, texto, !!(req.body || {}).limpiarVacias);
+  const d = await obraDetalle(req.params.id); ok(res, { ...d, alcanceCreado: r });
+}));
+/* Jornadas previstas */
+app.post('/api/obras/:id/previstas', OBRAS_ACC, rutaObras(async (req, res) => {
+  if (!esUuid(req.params.id)) return bad(res, 'Obra no encontrada.', 404);
+  if (!(await pool.query('select 1 from obras where id=$1', [req.params.id])).rows[0]) return bad(res, 'Obra no encontrada.', 404);
+  const b = req.body || {};
+  const fechas = [...new Set(Array.isArray(b.fechas) ? b.fechas : [])];
+  if (!fechas.length || fechas.length > 62 || !fechas.every(esFechaISO)) return bad(res, 'Elegí entre 1 y 62 fechas válidas.');
+  const ids = (Array.isArray(b.usuarioIds) ? b.usuarioIds : []).filter(esUuid).slice(0, 20);
+  if (!ids.length) return bad(res, 'Elegí quién va a ir.');
+  const us = (await pool.query('select id, nombre, apellido from usuarios where id = any($1::uuid[])', [ids])).rows;
+  if (!us.length) return bad(res, 'Usuarios inválidos.');
+  const personas = JSON.stringify(us.map(u => ({ usuarioId: u.id, nombre: `${u.nombre} ${u.apellido}` })));
+  for (const f of fechas) {
+    await pool.query(`insert into obra_jornadas_previstas (obra_id, fecha, personas, jornada_id) values ($1, $2, $3, (select id from obra_jornadas where obra_id=$1 and fecha=$2 limit 1))
+      on conflict (obra_id, fecha) do update set personas = excluded.personas where obra_jornadas_previstas.jornada_id is null`, [req.params.id, f, personas]);
+  }
+  ok(res, await obraDetalle(req.params.id));
+}));
+app.delete('/api/obras/previstas/:pid', OBRAS_ACC, rutaObras(async (req, res) => {
+  const p = esUuid(req.params.pid) ? (await pool.query('select id, obra_id from obra_jornadas_previstas where id=$1', [req.params.pid])).rows[0] : null;
+  if (!p) return bad(res, 'Jornada prevista no encontrada.', 404);
+  await pool.query('delete from obra_jornadas_previstas where id=$1', [p.id]);
+  ok(res, await obraDetalle(p.obra_id));
+}));
+app.get('/api/obras/previstas/:pid/resumen', OBRAS_ACC, rutaObras(async (req, res) => {
+  const p = esUuid(req.params.pid) ? (await pool.query(`select id, obra_id, to_char(fecha,'YYYY-MM-DD') as fecha, personas, jornada_id from obra_jornadas_previstas where id=$1`, [req.params.pid])).rows[0] : null;
+  if (!p) return bad(res, 'Esa jornada prevista ya no existe.', 404);
+  ok(res, p);
+}));
+/* ---------------- Parte del día (un parte por instalador y día, sin planificar obras) ----------------
+   Cada instalador recibe un aviso al cierre y responde con el parte de las obras donde estuvo o con
+   "hoy no trabajé en obra". "Respondió" = hay una fila trabajo/no_trabajo en obra_partes_dia. */
+const MIGRA_PARTES_DIA = MIGRA_OBRAS.then(() => pool.query(`create table if not exists obra_partes_dia (
+  usuario_id uuid not null references usuarios(id) on delete cascade,
+  fecha date not null,
+  estado text not null default 'pendiente' check (estado in ('pendiente','trabajo','no_trabajo')),
+  respondido_at timestamptz,
+  aviso_cierre_at timestamptz, aviso_noche_at timestamptz, aviso_manana_at timestamptz, aviso_escala_at timestamptz,
+  creado timestamptz not null default now(),
+  primary key (usuario_id, fecha))`))
+  .catch(e => console.error('No se pudo migrar partes del día:', e.message));
+const esLaborable = f => { const d = new Date(f + 'T12:00:00Z').getUTCDay(); return d >= 1 && d <= 5; };
+function siguienteLaborable(f) { let g = sumaDiasFecha(f, 1); while (!esLaborable(g)) g = sumaDiasFecha(g, 1); return g; }
+async function marcarParteDia(ids, fecha, estado) {
+  const u = [...new Set((ids || []).filter(esUuid))]; if (!u.length || !esFechaISO(fecha)) return;
+  await pool.query(`insert into obra_partes_dia (usuario_id, fecha, estado, respondido_at) select id, $2::date, $3, now() from usuarios where id = any($1::uuid[])
+    on conflict (usuario_id, fecha) do update set estado = case when excluded.estado = 'trabajo' or obra_partes_dia.estado = 'trabajo' then 'trabajo' else excluded.estado end,
+      respondido_at = coalesce(obra_partes_dia.respondido_at, now())`, [u, fecha, estado]);
+}
+async function instaladoresObras() {
+  return (await pool.query(`select u.id, u.nombre, u.apellido, u.telegram_chat_id from usuarios u
+    where u.acceso_obras and u.id is distinct from (select obras_admin_usuario_id from configuracion where id=1) order by u.nombre, u.apellido`)).rows;
+}
+async function partesDesde(hoy) {
+  const r = (await pool.query(`select to_char(obras_partes_desde,'YYYY-MM-DD') as d from configuracion where id=1`)).rows[0];
+  if (r && r.d) return r.d;
+  await pool.query('update configuracion set obras_partes_desde=$1::date where id=1 and obras_partes_desde is null', [hoy]);
+  return hoy;
+}
+function fechaLimiteParte(hoy) { return sumaDiasFecha(hoy, -14); }
+app.get('/api/obras/parte-dia', OBRAS_ACC, rutaObras(async (req, res) => {
+  const hoy = ahoraMontevideo().fecha, fecha = String(req.query.fecha || hoy), uid = req.obrasCtx.userId;
+  if (!esFechaISO(fecha) || fecha > hoy || fecha < fechaLimiteParte(hoy)) return bad(res, 'Solo se pueden cargar partes de los últimos 14 días.');
+  const yo = (await pool.query('select id, nombre, apellido from usuarios where id=$1', [uid])).rows[0];
+  const row = (await pool.query('select estado from obra_partes_dia where usuario_id=$1 and fecha=$2', [uid, fecha])).rows[0];
+  const obras = (await pool.query(SQL_OBRA_RESUMEN + ` where o.estado <> 'terminada'` + (req.obrasCtx.gestor ? '' : ` and ${SQL_OBRA_VISIBLE}`) + ' order by o.nombre', req.obrasCtx.gestor ? [] : [uid])).rows;
+  const ids = obras.map(o => o.id);
+  const etapas = ids.length ? (await pool.query('select id, obra_id, nombre, orden from obra_etapas where obra_id = any($1::uuid[]) order by orden, nombre', [ids])).rows : [];
+  const tareas = ids.length ? (await pool.query('select id, etapa_id, texto, hecha from obra_tareas where obra_id = any($1::uuid[]) order by orden, texto', [ids])).rows : [];
+  const mio = JSON.stringify([{ usuarioId: uid }]);
+  const agendadas = new Set((await pool.query(`select obra_id from obra_jornadas_previstas where fecha=$1 and personas @> $2::jsonb`, [fecha, mio])).rows.map(r => String(r.obra_id)));
+  const cargadas = new Set((await pool.query(`select obra_id from obra_jornadas where fecha=$1 and personas @> $2::jsonb`, [fecha, mio])).rows.map(r => String(r.obra_id)));
+  const recientes = {}; (await pool.query(`select obra_id, to_char(max(fecha),'YYYY-MM-DD') as f from obra_jornadas where fecha >= $1::date - 30 and personas @> $2::jsonb group by obra_id`, [fecha, mio])).rows.forEach(r => { recientes[String(r.obra_id)] = r.f; });
+  const out = obras.map(o => {
+    const es = etapas.filter(e => String(e.obra_id) === String(o.id)).map(e => ({ id: e.id, nombre: e.nombre, tareas: tareas.filter(t => String(t.etapa_id) === String(e.id)).map(t => ({ id: t.id, texto: t.texto, hecha: t.hecha })) }));
+    const actual = es.find(e => e.tareas.some(t => !t.hecha)) || es[0] || null;
+    return { id: o.id, nombre: o.nombre, cliente: o.cliente_nombre || '', etapas: es, etapaActual: actual ? actual.id : null,
+      agendada: agendadas.has(String(o.id)), cargada: cargadas.has(String(o.id)), reciente: recientes[String(o.id)] || null };
+  }).sort((a, b) => (b.agendada - a.agendada) || String(b.reciente || '').localeCompare(String(a.reciente || '')) || a.nombre.localeCompare(b.nombre));
+  const equipo = (await pool.query(`select id, nombre, apellido from usuarios where acceso_obras and (id = $1 or id is distinct from (select obras_admin_usuario_id from configuracion where id=1)) order by nombre, apellido`, [uid])).rows.map(u => ({ id: u.id, nombre: `${u.nombre} ${u.apellido}` }));
+  ok(res, { fecha, hoy, estado: row ? row.estado : 'pendiente', yo: { id: yo.id, nombre: `${yo.nombre} ${yo.apellido}` }, obras: out, equipo });
+}));
+app.post('/api/obras/parte-dia', OBRAS_ACC, rutaObras(async (req, res) => {
+  const hoy = ahoraMontevideo().fecha, b = req.body || {}, fecha = String(b.fecha || hoy);
+  if (!esFechaISO(fecha) || fecha > hoy || fecha < fechaLimiteParte(hoy)) return bad(res, 'Fecha inválida.');
+  if (b.estado !== 'no_trabajo') return bad(res, 'Estado inválido.');
+  await marcarParteDia([req.obrasCtx.userId], fecha, 'no_trabajo');
+  const row = (await pool.query('select estado from obra_partes_dia where usuario_id=$1 and fecha=$2', [req.obrasCtx.userId, fecha])).rows[0];
+  ok(res, { fecha, estado: row.estado });
+}));
+/* Agenda opcional: qué obras visita cada instalador en una fecha (usa obra_jornadas_previstas) */
+app.get('/api/obras/agenda', OBRAS_ACC, rutaObras(async (req, res) => {
+  if (!req.obrasCtx.gestor) return bad(res, 'No tenés permiso para ver la agenda.', 403);
+  const fecha = String(req.query.fecha || siguienteLaborable(ahoraMontevideo().fecha));
+  if (!esFechaISO(fecha)) return bad(res, 'Fecha inválida.');
+  const usuarios = (await instaladoresObras()).map(u => ({ id: u.id, nombre: `${u.nombre} ${u.apellido}`, tiene_telegram: !!u.telegram_chat_id }));
+  const obras = (await pool.query(`select id, nombre from obras where estado <> 'terminada' order by nombre`)).rows;
+  const asignaciones = {};
+  (await pool.query(`select obra_id, personas, jornada_id from obra_jornadas_previstas where fecha=$1`, [fecha])).rows.forEach(p => (p.personas || []).forEach(x => { if (x.usuarioId) (asignaciones[x.usuarioId] = asignaciones[x.usuarioId] || []).push(p.obra_id); }));
+  ok(res, { fecha, usuarios, obras, asignaciones });
+}));
+app.put('/api/obras/agenda', OBRAS_ACC, rutaObras(async (req, res) => {
+  if (!req.obrasCtx.gestor) return bad(res, 'No tenés permiso para cambiar la agenda.', 403);
+  const b = req.body || {}, hoy = ahoraMontevideo().fecha;
+  if (!esFechaISO(b.fecha) || b.fecha < hoy || b.fecha > sumaDiasFecha(hoy, 60)) return bad(res, 'Elegí una fecha entre hoy y los próximos 60 días.');
+  const asg = b.asignaciones && typeof b.asignaciones === 'object' ? b.asignaciones : {};
+  const uids = Object.keys(asg).filter(esUuid).slice(0, 50);
+  const us = uids.length ? (await pool.query('select id, nombre, apellido from usuarios where id = any($1::uuid[])', [uids])).rows : [];
+  const valid = new Set((await pool.query(`select id from obras where estado <> 'terminada'`)).rows.map(r => String(r.id)));
+  const porObra = new Map();
+  (await pool.query('select obra_id, personas from obra_jornadas_previstas where fecha=$1 and jornada_id is null', [b.fecha])).rows
+    .forEach(p => porObra.set(String(p.obra_id), (p.personas || []).filter(x => !x.usuarioId || !uids.includes(String(x.usuarioId)))));
+  for (const u of us) for (const oid of (Array.isArray(asg[u.id]) ? asg[u.id] : []).map(String)) {
+    if (!valid.has(oid)) continue;
+    const l = porObra.get(oid) || []; l.push({ usuarioId: u.id, nombre: `${u.nombre} ${u.apellido}` }); porObra.set(oid, l);
+  }
+  await pool.query('delete from obra_jornadas_previstas where fecha=$1 and jornada_id is null', [b.fecha]);
+  for (const [oid, personas] of porObra) if (personas.length) await pool.query(`insert into obra_jornadas_previstas (obra_id, fecha, personas) values ($1,$2,$3) on conflict (obra_id, fecha) do nothing`, [oid, b.fecha, JSON.stringify(personas)]);
+  ok(res, { fecha: b.fecha });
+}));
+/* Tablero */
+async function obrasPendientes(hoy, ahoraMin, userId) {
+  const desde = await partesDesde(hoy);
+  const dias = []; for (let i = 0; i <= 3; i++) { const f = sumaDiasFecha(hoy, -i); if (f >= desde && esLaborable(f) && (f < hoy || ahoraMin >= OBRAS_HORA_CIERRE)) dias.push(f); }
+  const insts = userId ? (await instaladoresObras()).filter(u => String(u.id) === String(userId)) : await instaladoresObras();
+  if (userId && !insts.length) { const u = (await pool.query('select id, nombre, apellido, telegram_chat_id from usuarios where id=$1', [userId])).rows[0]; if (u) insts.push(u); }
+  const filas = insts.length ? (await pool.query(`select usuario_id, to_char(fecha,'YYYY-MM-DD') as fecha, estado,
+      (case when aviso_escala_at is not null then 4 when aviso_manana_at is not null then 3 when aviso_noche_at is not null then 2 when aviso_cierre_at is not null then 1 else 0 end) as avisos
+    from obra_partes_dia where usuario_id = any($1::uuid[]) and fecha >= $2::date`, [insts.map(u => u.id), sumaDiasFecha(hoy, -4)])).rows : [];
+  const jorHoy = insts.length ? (await pool.query(`select j.personas, o.nombre from obra_jornadas j join obras o on o.id=j.obra_id where j.fecha=$1`, [hoy])).rows : [];
+  const hoyTabla = insts.map(u => {
+    const r = filas.find(x => String(x.usuario_id) === String(u.id) && x.fecha === hoy);
+    const obras = [...new Set(jorHoy.filter(j => (j.personas || []).some(p => String(p.usuarioId) === String(u.id))).map(j => j.nombre))];
+    return { id: u.id, nombre: `${u.nombre} ${u.apellido}`, tiene_telegram: !!u.telegram_chat_id, estado: r && r.estado !== 'pendiente' ? r.estado : (dias.includes(hoy) ? 'pendiente' : 'espera'), avisos: r ? Number(r.avisos) : 0, obras };
+  });
+  const atrasados = [];
+  for (const f of dias) for (const u of insts) {
+    if (f === hoy) continue; const r = filas.find(x => String(x.usuario_id) === String(u.id) && x.fecha === f);
+    if (!r || r.estado === 'pendiente') atrasados.push({ usuarioId: u.id, nombre: `${u.nombre} ${u.apellido}`, fecha: f, avisos: r ? Number(r.avisos) : 0 });
+  }
+  atrasados.sort((a, b) => a.fecha.localeCompare(b.fecha));
+  let sinMovimiento = [];
+  if (!userId) {
+    sinMovimiento = (await pool.query(`select o.id, o.nombre, ($1::date - coalesce((select max(j.fecha) from obra_jornadas j where j.obra_id=o.id), o.fecha_inicio, o.creado::date)) as dias
+      from obras o where o.estado='en_curso' and ($1::date - coalesce((select max(j.fecha) from obra_jornadas j where j.obra_id=o.id), o.fecha_inicio, o.creado::date)) >= ${OBRAS_DIAS_SIN_MOVIMIENTO}
+        and not exists (select 1 from obra_jornadas_previstas p where p.obra_id=o.id and p.fecha >= $1::date) order by dias desc`, [hoy])).rows.map(r => ({ ...r, dias: Number(r.dias) }));
+  }
+  return { hoy, personas: userId ? [] : hoyTabla, miEstado: userId && hoyTabla[0] ? hoyTabla[0].estado : null, atrasados, sinMovimiento };
+}
+app.get('/api/obras/pendientes', OBRAS_ACC, rutaObras(async (req, res) => {
+  const a = ahoraMontevideo();
+  ok(res, await obrasPendientes(a.fecha, a.min, req.obrasCtx.gestor ? null : req.obrasCtx.userId));
+}));
+/* Avisos automáticos por Telegram: cierre → recordatorio → mañana siguiente → escalada al administrador de Obras */
+let revisandoPartesObras = false;
+async function revisarPartesObras() {
+  if (revisandoPartesObras) return; revisandoPartesObras = true;
+  try {
+    const ahora = ahoraMontevideo(); const base = process.env.RENDER_EXTERNAL_URL || process.env.APP_BASE_URL || '';
+    const etapas = [
+      { k: 'cierre', col: 'aviso_cierre_at', due: f => claveFechaMin(f, OBRAS_HORA_CIERRE) }, { k: 'noche', col: 'aviso_noche_at', due: f => claveFechaMin(f, OBRAS_HORA_NOCHE) },
+      { k: 'manana', col: 'aviso_manana_at', due: f => claveFechaMin(siguienteLaborable(f), OBRAS_HORA_MANANA) }, { k: 'escala', col: 'aviso_escala_at', due: f => claveFechaMin(siguienteLaborable(f), OBRAS_HORA_ESCALA) }];
+    const admin = (await pool.query('select u.id, u.telegram_chat_id from configuracion c join usuarios u on u.id = c.obras_admin_usuario_id where c.id=1')).rows[0];
+    const insts = await instaladoresObras();
+    const desde = await partesDesde(ahora.fecha);
+    const fechas = [sumaDiasFecha(ahora.fecha, -4), sumaDiasFecha(ahora.fecha, -3), sumaDiasFecha(ahora.fecha, -2), sumaDiasFecha(ahora.fecha, -1), ahora.fecha].filter(f => f >= desde && esLaborable(f));
+    for (const f of fechas) {
+      if (ahora.key < etapas[0].due(f)) continue;
+      for (const u of insts) await pool.query(`insert into obra_partes_dia (usuario_id, fecha) values ($1,$2) on conflict do nothing`, [u.id, f]);
+      const filas = (await pool.query(`select * from obra_partes_dia where fecha=$1 and estado='pendiente' and aviso_escala_at is null and usuario_id = any($2::uuid[])`, [f, insts.map(u => u.id)])).rows;
+      for (const p of filas) {
+        const debidas = etapas.filter(e => !p[e.col] && ahora.key >= e.due(f));
+        if (!debidas.length) continue;
+        const objetivo = debidas[debidas.length - 1];
+        await pool.query(`update obra_partes_dia set ${debidas.map(e => `${e.col}=now()`).join(', ')} where usuario_id=$1 and fecha=$2`, [p.usuario_id, f]);
+        if (ahora.key > etapas[3].due(f) + 72 * 60) continue; // muy vieja: se marca y no se insiste
+        const u = insts.find(x => String(x.id) === String(p.usuario_id)); if (!u) continue;
+        const fechaTxt = f.split('-').reverse().join('/'), esHoy = f === ahora.fecha;
+        const nombre = `${u.nombre} ${u.apellido}`;
+        if (objetivo.k !== 'escala') {
+          const texto = objetivo.k === 'cierre' ? `📋 <b>Hola ${escapeHtmlServer(u.nombre)}, ¿dónde trabajaste hoy?</b>\nCompletá el parte del día (1 minuto) o avisá que hoy no trabajaste en obra.`
+            : objetivo.k === 'noche' ? `⏰ Recordatorio: todavía falta tu parte del ${esHoy ? 'día de hoy' : fechaTxt}.`
+            : `⚠️ Ayer (${fechaTxt}) quedó sin cargar tu parte. Completalo antes de arrancar, mientras te acordás.`;
+          const extra = base.startsWith('https://') ? { reply_markup: { inline_keyboard: [[{ text: '📝 Completar parte del día', url: `${base}/?parte=${f}` }], [{ text: esHoy ? 'Hoy no trabajé en obra' : 'Ese día no trabajé en obra', url: `${base}/?parte=${f}&nt=1` }]] } } : null;
+          const textoFinal = extra || !base ? texto : `${texto}\n${base}/?parte=${f}`;
+          const enviado = u.telegram_chat_id ? await enviarTelegramARegistrado(u.telegram_chat_id, textoFinal, null, extra) : false;
+          continue; // sin Telegram no hay a quién avisar: la escalada (con la aclaración) le llega al administrador a la hora fijada
+        }
+        if (admin && admin.telegram_chat_id) await enviarTelegramARegistrado(admin.telegram_chat_id, `🔔 <b>Parte sin cargar</b>\n${escapeHtmlServer(nombre)} no respondió el parte del ${fechaTxt}.${u.telegram_chat_id ? '' : '\n(No tiene Telegram vinculado)'}${base ? `\n${base}` : ''}`);
+      }
+    }
+    // Resumen diario para el administrador de Obras
+    if (admin && admin.telegram_chat_id && ahora.min >= OBRAS_HORA_RESUMEN) {
+      const ult = (await pool.query(`select to_char(obras_resumen_ultimo,'YYYY-MM-DD') as u from configuracion where id=1`)).rows[0];
+      if (!ult || ult.u !== ahora.fecha) {
+        await pool.query('update configuracion set obras_resumen_ultimo=$1::date where id=1', [ahora.fecha]);
+        const pend = await obrasPendientes(ahora.fecha, ahora.min, null);
+        const porPers = {}; pend.atrasados.forEach(p => { (porPers[p.nombre] = porPers[p.nombre] || []).push(p.fecha.split('-').reverse().slice(0, 2).join('/')); });
+        const lineas = [...Object.entries(porPers).map(([n, a]) => `⚠️ ${escapeHtmlServer(n)}: sin parte ${a.join(', ')}`), ...pend.sinMovimiento.map(o => `⏸ ${escapeHtmlServer(o.nombre)}: ${o.dias} días sin movimiento`)];
+        if (lineas.length) await enviarTelegramARegistrado(admin.telegram_chat_id, `📊 <b>Resumen de obras</b>\n${lineas.join('\n')}${base ? `\n${base}` : ''}`);
+      }
+    }
+  } catch (e) { console.error('Error revisando partes de obras:', e.message); } finally { revisandoPartesObras = false; }
+}
+setTimeout(revisarPartesObras, 45000);
+setInterval(revisarPartesObras, 5 * 60 * 1000);
 app.get('/api/obras', OBRAS_ACC, rutaObras(async (req, res) => {
-  const rows = (await pool.query(SQL_OBRA_RESUMEN + ' order by (o.estado = \'terminada\'), o.creado desc')).rows;
+  const c = req.obrasCtx;
+  const rows = (await pool.query(SQL_OBRA_RESUMEN + (c.gestor ? '' : ` where ${SQL_OBRA_VISIBLE}`) + ' order by (o.estado = \'terminada\'), o.creado desc', c.gestor ? [] : [c.userId])).rows;
   ok(res, rows.map(obraConAvance));
 }));
 app.post('/api/obras', OBRAS_ACC, rutaObras(async (req, res) => {
@@ -6456,7 +6765,9 @@ app.post('/api/obras', OBRAS_ACC, rutaObras(async (req, res) => {
     [c.nombre, c.cliente_id || null, c.direccion || '', c.fecha_inicio || null, c.fecha_fin_estimada || null, c.responsable_id || null, c.estado || 'planificada', c.notas || '',
      staff ? `${staff.nombre} ${staff.apellido}` : null]);
   const id = r.rows[0].id;
-  if ((req.body || {}).usarPlantilla !== false) {
+  const alcanceTxt = String((req.body || {}).alcance || '').trim();
+  if (alcanceTxt && parsearAlcance(alcanceTxt).length) await aplicarAlcance(id, alcanceTxt, false);
+  else if ((req.body || {}).usarPlantilla !== false) {
     for (let i = 0; i < OBRA_ETAPAS_BASE.length; i++) await pool.query('insert into obra_etapas (obra_id, orden, nombre) values ($1,$2,$3)', [id, i + 1, OBRA_ETAPAS_BASE[i]]);
   }
   ok(res, await obraDetalle(id));
@@ -6577,6 +6888,8 @@ app.post('/api/obras/:id/jornadas', OBRAS_ACC, rutaObras(async (req, res) => {
     `insert into obra_jornadas (obra_id, etapa_id, fecha, hora_inicio, hora_fin, horas, personas, tareas_realizadas, observaciones, creado_por)
      values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id`,
     [o.id, c.etapa_id, c.fecha, c.hora_inicio, c.hora_fin, c.horas, c.personas, c.tareas_realizadas, c.observaciones, staff ? `${staff.nombre} ${staff.apellido}` : null]);
+  await pool.query('update obra_jornadas_previstas set jornada_id=$1 where obra_id=$2 and fecha=$3 and jornada_id is null', [r.rows[0].id, o.id, c.fecha]);
+  await marcarParteDia([req.session.userId, ...JSON.parse(c.personas).map(p => p.usuarioId)], c.fecha, 'trabajo').catch(e => console.error('Parte del día:', e.message));
   await marcarTareasHechas(o.id, (req.body || {}).tareasIds, req.session.userId);
   if (o.estado === 'planificada') await pool.query(`update obras set estado='en_curso' where id=$1`, [o.id]);
   const d = await obraDetalle(o.id);
@@ -6595,6 +6908,9 @@ app.put('/api/obras/jornadas/:jid', OBRAS_ACC, rutaObras(async (req, res) => {
   await pool.query(
     `update obra_jornadas set etapa_id=$1, fecha=$2, hora_inicio=$3, hora_fin=$4, horas=$5, personas=$6, tareas_realizadas=$7, observaciones=$8 where id=$9`,
     [c.etapa_id, c.fecha, c.hora_inicio, c.hora_fin, c.horas, c.personas, c.tareas_realizadas, c.observaciones, j.id]);
+  await pool.query('update obra_jornadas_previstas set jornada_id=null where jornada_id=$1 and fecha<>$2', [j.id, c.fecha]);
+  await pool.query('update obra_jornadas_previstas set jornada_id=$1 where obra_id=$2 and fecha=$3 and jornada_id is null', [j.id, j.obra_id, c.fecha]);
+  await marcarParteDia(JSON.parse(c.personas).map(p => p.usuarioId), c.fecha, 'trabajo').catch(e => console.error('Parte del día:', e.message));
   await marcarTareasHechas(j.obra_id, (req.body || {}).tareasIds, req.session.userId);
   ok(res, await obraDetalle(j.obra_id));
 }));

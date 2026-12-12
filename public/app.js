@@ -147,6 +147,7 @@ async function boot() {
       iniciarSondeoDeNotificaciones();
       const idDesdeUrl = new URLSearchParams(window.location.search).get('ticket');
       if (idDesdeUrl) { state.view = 'ticket'; state.ticketId = idDesdeUrl; }
+      await abrirParteDesdeUrl();
     } else if (r.session && r.session.type === 'cliente') {
       session = r.session; state.view = 'cliente-dashboard';
       // Se trae el perfil ya acá (no solo cuando entra a "Mi perfil") porque el rol del cliente
@@ -284,7 +285,7 @@ async function handleLogin(ev) {
     const me = await api('GET', '/api/auth/me');
     session = me.session;
     state.authError = '';
-    if (r.type === 'staff') { state.view = 'dashboard'; await loadStaffData(); iniciarSondeoDeNotificaciones(); }
+    if (r.type === 'staff') { state.view = 'dashboard'; await loadStaffData(); iniciarSondeoDeNotificaciones(); await abrirParteDesdeUrl(); }
     else { state.view = 'cliente-dashboard'; await loadClienteTickets(); }
   } catch (e) { state.authError = e.message; }
   render();
@@ -7831,7 +7832,7 @@ function obIniciales(n) { return String(n || '?').trim().split(/\s+/).slice(0, 2
 function obChipEstado(e) { return `<span class="ob-estado ob-e-${e}">${OB_ESTADOS[e] || e}</span>`; }
 function obAvatares(personas) { return (personas || []).slice(0, 5).map((p, i) => `<span class="ob-av ${i % 3 === 1 ? 'g' : i % 3 === 2 ? 'a' : ''}" title="${escapeHtml(p.nombre)}">${escapeHtml(obIniciales(p.nombre))}</span>`).join('') + ((personas || []).length > 5 ? `<span class="ob-av">+${personas.length - 5}</span>` : ''); }
 function obFotoUrl(jid, fid) { return `/api/obras/jornadas/${jid}/fotos/${fid}/ver`; }
-async function cargarObras() { try { state.obras = await api('GET', '/api/obras'); } catch (e) { state.obras = []; showToast(e.message); } obRender(); }
+async function cargarObras() { try { const [o, p] = await Promise.all([api('GET', '/api/obras'), api('GET', '/api/obras/pendientes').catch(() => null)]); state.obras = o; state.obrasPend = p; } catch (e) { state.obras = []; showToast(e.message); } obRender(); }
 async function cargarObraDetalle(id) { try { state.obraDet = await api('GET', '/api/obras/' + id); } catch (e) { showToast(e.message); state.view = 'obras'; state.obras = null; } obRender(); }
 function abrirObra(id) { state.obraTab = 'obra'; state.obraId = id; state.obraDet = null; state.view = 'obra'; render(); }
 function obActualizar(d) { if (d && d.obra) { state.obraDet = d; state.obras = null; } }
@@ -7844,22 +7845,23 @@ function renderObrasLista() {
       <div class="ob-card-f"><span><b>${o.avance}%</b> de avance</span><span>${o.jornadas} jornada${o.jornadas === 1 ? '' : 's'} · ${obHoras(o.horas)}</span><span>${o.ultima_jornada ? 'Última: ' + obFecha(o.ultima_jornada, true) : 'Sin jornadas'}</span></div>
     </div>`).join('');
   return `<div class="page-head"><div><h1>Obras</h1><div class="sub">Seguimiento de cada instalación: etapas, jornadas, quiénes fueron y fotos.</div></div>
-    <div class="page-head-actions"><button class="btn btn-primary" onclick="abrirObraForm()">${iconoLucide('plus')} Nueva obra</button></div></div>
-    ${state.obras.length ? `<div class="ob-grid">${cards}</div>` : `<div class="empty-state">Todavía no hay obras. Creá la primera con “Nueva obra”.</div>`}`;
+    <div class="page-head-actions"><button class="btn ${esGestorObras() ? 'btn-ghost' : 'btn-primary'}" onclick="abrirParteDia()">${iconoLucide('clipboard-check')} Parte del día</button>${esGestorObras() ? `<button class="btn btn-ghost" onclick="agAbrir()">${iconoLucide('calendar-days')} Agenda</button><button class="btn btn-primary" onclick="abrirObraForm()">${iconoLucide('plus')} Nueva obra</button>` : ''}</div></div>
+    ${renderObrasPendientes()}
+    ${state.obras.length ? `<div class="ob-grid">${cards}</div>` : `<div class="empty-state">${esGestorObras() ? 'Todavía no hay obras. Creá la primera con “Nueva obra”.' : 'Todavía no tenés obras asignadas.'}</div>`}`;
 }
 function renderObraDetalle() {
   if (!state.obraDet || String(state.obraDet.obra.id) !== String(state.obraId)) { cargarObraDetalle(state.obraId); return '<div class="empty-state cargando">Cargando…</div>'; }
   const { obra: o, etapas, jornadas } = state.obraDet;
-  const u = currentUser();
+  const u = currentUser(); const gest = esGestorObras();
   const actual = etapas.find(e => e.tareas.length && e.avance < 100);
   const etapasHtml = etapas.map(e => {
     const hecha = e.tareas.length > 0 && e.avance === 100;
     return `<div class="ob-etapa ${hecha ? 'done' : actual && actual.id === e.id ? 'cur' : ''}">
       <h4><span>${escapeHtml(e.nombre)}</span><span class="ob-etapa-pct">${e.tareas.length ? e.avance + '%' : '—'}</span></h4>
       <div class="ob-prog sm"><b style="width:${e.avance}%"></b></div>
-      <div class="ob-tareas">${e.tareas.map(t => `<div class="ob-tarea ${t.hecha ? 'd' : ''}"><button type="button" class="ob-chk ${t.hecha ? 'on' : ''}" onclick="obToggleTarea('${t.id}', ${!t.hecha})" aria-label="${t.hecha ? 'Desmarcar' : 'Marcar'} tarea">${t.hecha ? iconoLucide('check') : ''}</button><span onclick="obTextoAbrir('editar-tarea','${t.id}')" title="${t.hecha && t.hecha_por ? 'Hecha por ' + escapeHtml(t.hecha_por) : 'Tocá para editar'}">${escapeHtml(t.texto)}</span></div>`).join('') || '<div class="ob-vacio">Sin tareas todavía</div>'}</div>
+      <div class="ob-tareas">${e.tareas.map(t => `<div class="ob-tarea ${t.hecha ? 'd' : ''}"><button type="button" class="ob-chk ${t.hecha ? 'on' : ''}" onclick="obToggleTarea('${t.id}', ${!t.hecha})" aria-label="${t.hecha ? 'Desmarcar' : 'Marcar'} tarea">${t.hecha ? iconoLucide('check') : ''}</button><span ${gest ? `onclick="obTextoAbrir('editar-tarea','${t.id}')"` : ''} title="${t.hecha && t.hecha_por ? 'Hecha por ' + escapeHtml(t.hecha_por) : gest ? 'Tocá para editar' : ''}">${escapeHtml(t.texto)}</span></div>`).join('') || '<div class="ob-vacio">Sin tareas todavía</div>'}</div>
       <div class="ob-minij">${iconoLucide('clock')}<span>${e.jornadas} jornada${e.jornadas === 1 ? '' : 's'} · ${obHoras(e.horas)}</span></div>
-      <div class="ob-etapa-acc"><button class="ob-link" onclick="obTextoAbrir('tarea','${e.id}')">${iconoLucide('plus')} Tarea</button><button class="ob-link" onclick="obTextoAbrir('editar-etapa','${e.id}')">${iconoLucide('pencil')} Renombrar</button><button class="ob-link red" onclick="obBorrarEtapa('${e.id}')">${iconoLucide('trash-2')}</button></div>
+      ${gest ? `<div class="ob-etapa-acc"><button class="ob-link" onclick="obTextoAbrir('tarea','${e.id}')">${iconoLucide('plus')} Tarea</button><button class="ob-link" onclick="obTextoAbrir('editar-etapa','${e.id}')">${iconoLucide('pencil')} Renombrar</button><button class="ob-link red" onclick="obBorrarEtapa('${e.id}')">${iconoLucide('trash-2')}</button></div>` : ''}
     </div>`;
   }).join('');
   const fotos = jornadas.flatMap(j => j.fotos.map(f => ({ jid: j.id, fid: f.id }))).slice(0, 8);
@@ -7872,12 +7874,12 @@ function renderObraDetalle() {
   return `<div class="ob-back"><button class="ob-link" onclick="go('obras')">${iconoLucide('chevron-left')} Obras</button></div>
     <div class="page-head"><div><h1>${escapeHtml(o.nombre)} ${obChipEstado(o.estado)}</h1>
       <div class="sub">${[o.cliente_nombre ? escapeHtml(o.cliente_nombre) : '', o.direccion ? escapeHtml(o.direccion) : '', o.fecha_inicio ? 'Desde ' + obFecha(o.fecha_inicio, true) : '', o.fecha_fin_estimada ? 'Fin estimado ' + obFecha(o.fecha_fin_estimada, true) : '', o.responsable_nombre ? 'Responsable: ' + escapeHtml(o.responsable_nombre) : ''].filter(Boolean).join(' · ')}</div></div>
-      <div class="page-head-actions"><button class="btn btn-ghost" onclick="abrirObraForm('${o.id}')">${iconoLucide('pencil')} Editar</button><button class="btn btn-primary" onclick="obJornadaForm()">${iconoLucide('plus')} Nueva jornada</button></div></div>
+      <div class="page-head-actions">${gest ? `<button class="btn btn-ghost" onclick="abrirObraForm('${o.id}')">${iconoLucide('pencil')} Editar</button>` : ''}<button class="btn btn-primary" onclick="obJornadaForm()">${iconoLucide('plus')} Nueva jornada</button></div></div>
     ${o.notas ? `<div class="ob-notas">${escapeHtml(o.notas)}</div>` : ''}
     <div class="ob-avance"><div class="ob-avance-h"><b>Avance general</b><span>${o.avance}%</span></div><div class="ob-prog"><b style="width:${o.avance}%"></b></div>
       <div class="ob-kpis"><span><b>${o.tareas_hechas}/${o.total_tareas}</b> tareas</span><span><b>${o.jornadas}</b> jornadas</span><span><b>${obHoras(o.horas)}</b> trabajadas</span></div></div>
     <div class="ob-tabs"><button class="ob-tab ${state.obraTab !== 'remitos' ? 'on' : ''}" onclick="obTab('obra')">Etapas y jornadas</button><button class="ob-tab ${state.obraTab === 'remitos' ? 'on' : ''}" onclick="obTab('remitos')">Remitos (${(state.obraDet.remitos || []).filter(r => r.estado !== 'anulado').length})</button></div>
-    ${state.obraTab === 'remitos' ? renderObraRemitos() : `<div class="ob-sec"><h3>Etapas</h3><button class="btn btn-ghost sm" onclick="obTextoAbrir('etapa')">${iconoLucide('plus')} Etapa</button></div>
+    ${state.obraTab === 'remitos' ? renderObraRemitos() : `<div class="ob-sec"><h3>Etapas</h3>${gest ? `<div><button class="btn btn-ghost sm" onclick="obAlcanceAbrir()">Cargar alcance</button> <button class="btn btn-ghost sm" onclick="obTextoAbrir('etapa')">${iconoLucide('plus')} Etapa</button></div>` : ''}</div>
     <div class="ob-etapas">${etapasHtml || '<div class="empty-state">Agregá la primera etapa.</div>'}</div>
     <div class="ob-sec"><h3>Jornadas</h3></div>
     <div class="ob-jors">${jornadasHtml || '<div class="empty-state">Todavía no hay jornadas. Registrá la primera con “Nueva jornada”.</div>'}</div>
@@ -7897,7 +7899,7 @@ function abrirObraForm(id) {
 async function obSubmitObra(ev) {
   ev.preventDefault(); const fd = new FormData(ev.target); const f = state.obraForm;
   const body = { nombre: fd.get('nombre').trim(), clienteId: fd.get('clienteId') || null, direccion: fd.get('direccion').trim(), fechaInicio: fd.get('fechaInicio') || null, fechaFinEstimada: fd.get('fechaFinEstimada') || null, responsableId: fd.get('responsableId') || null, notas: fd.get('notas').trim() };
-  if (f.id) body.estado = fd.get('estado');
+  if (f.id) body.estado = fd.get('estado'); else if ((fd.get('alcance') || '').trim()) body.alcance = fd.get('alcance');
   try {
     const d = await api(f.id ? 'PUT' : 'POST', f.id ? '/api/obras/' + f.id : '/api/obras', body);
     state.obras = null; state.modal = null;
@@ -7920,6 +7922,7 @@ function renderObraFormModal() {
       <div class="field-row"><div class="field"><label>Responsable</label><select name="responsableId"><option value="">Sin responsable</option>${us}</select></div>
       ${f.id ? `<div class="field"><label>Estado</label><select name="estado">${Object.entries(OB_ESTADOS).map(([k, v]) => `<option value="${k}" ${f.estado === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>` : ''}</div>
       <div class="field"><label>Notas</label><textarea name="notas" rows="3" maxlength="4000">${escapeHtml(f.notas)}</textarea></div>
+      ${f.id ? '' : `<div class="field"><label>Alcance de la cotización (opcional)</label><textarea name="alcance" rows="5" placeholder="CANALIZACIÓN&#10;Tendido de caño 1° a 3° piso&#10;CABLEADO&#10;Cable UTP Cat6 a 8 cámaras"></textarea><div class="sub" style="margin:4px 0 0">Una línea por tarea; en MAYÚSCULAS abre una etapa. Si lo dejás vacío se usan las etapas habituales.</div></div>`}
       <div class="modal-actions"><button type="button" class="btn btn-ghost" onclick="closeModal()">Cancelar</button><button type="submit" class="btn btn-primary">${f.id ? 'Guardar' : 'Crear obra'}</button></div>
     </form></div></div>`;
 }
@@ -8159,7 +8162,160 @@ function renderRemitoVerModal() {
     : `<div class="modal-actions">${r.estado !== 'anulado' ? `<button class="btn btn-ghost" style="margin-right:auto;color:var(--stamp-red)" onclick="rmAccion('anular')">Anular</button>` : ''}<button class="btn btn-ghost" onclick="closeModal()">Cerrar</button>${r.estado === 'firmado' ? `<button class="btn btn-ghost" onclick="rmAccion('reenviar')">${iconoLucide('send')} Reenviar</button>` : ''}${r.estado === 'pendiente' ? `<button class="btn btn-primary" onclick="rmFirmarPendiente('${r.id}')">Firmar ahora</button>` : `<a class="btn btn-primary" href="/api/obras/remitos/${r.id}/pdf">PDF</a>`}</div>`}
   </div></div>`;
 }
+/* ---- Parte del día, agenda opcional y tablero ---- */
+ICONOS_LUCIDE['clipboard-check'] = ICONOS_LUCIDE['clipboard-check'] || '<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/>';
+state.obrasPend = null; state.parteDia = null; state.agendaForm = null; state.alcanceForm = null;
+const esGestorObras = () => !!(currentUser() && currentUser().es_superadmin);
+function sumaDiasLocal(f, n) { const [y, m, d] = f.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10); }
+function obEsLaborable(f) { const d = new Date(f + 'T12:00:00Z').getUTCDay(); return d >= 1 && d <= 5; }
+/* Parte del día */
+async function abrirParteDia(fecha, noTrabajo) {
+  try {
+    const hoy = obHoy(); fecha = fecha && /^\d{4}-\d{2}-\d{2}$/.test(fecha) ? fecha : hoy;
+    const d = await api('GET', '/api/obras/parte-dia?fecha=' + fecha);
+    if (noTrabajo) {
+      if (confirm(`¿Confirmás que el ${obFecha(d.fecha)} no trabajaste en ninguna obra?`)) { await api('POST', '/api/obras/parte-dia', { fecha: d.fecha, estado: 'no_trabajo' }); state.obrasPend = null; if (state.view === 'obras') cargarObras(); showToast('Listo, quedó registrado que no trabajaste en obra.'); }
+      return;
+    }
+    const sel = {};
+    d.obras.forEach(o => { sel[o.id] = { on: !!(o.agendada && !o.cargada), etapaId: o.etapaActual || '', tareasIds: [], horas: '', obs: '', personas: [d.yo.id], otros: '', fotos: [], enviada: false }; });
+    state.parteDia = { data: d, sel, enviando: false }; state.modal = 'parte-dia';
+    if (state.view !== 'obras') state.view = 'obras';
+    render();
+  } catch (e) { showToast(e.message); }
+}
+async function abrirParteDesdeUrl() {
+  const q = new URLSearchParams(window.location.search), p = q.get('parte'); if (!p) return;
+  const nt = q.get('nt') === '1';
+  try { history.replaceState(null, '', window.location.pathname); } catch (e) {}
+  if (!(currentUser() && currentUser().acceso_obras)) return;
+  await abrirParteDia(p === 'hoy' ? obHoy() : p, nt);
+}
+function pdRender() { const m = document.querySelector('.pd-modal'); const y = m ? m.scrollTop : 0; render(); const m2 = document.querySelector('.pd-modal'); if (m2) m2.scrollTop = y; }
+function pdLeer() {
+  const s = state.parteDia, fm = document.getElementById('pd-form'); if (!s || !fm) return; const fd = new FormData(fm);
+  Object.entries(s.sel).forEach(([oid, v]) => {
+    if (!v.on) return;
+    v.etapaId = fd.get('et_' + oid) || v.etapaId; v.tareasIds = fd.getAll('ta_' + oid); v.horas = fd.get('ho_' + oid) || ''; v.obs = fd.get('ob_' + oid) || '';
+    v.personas = fd.getAll('pe_' + oid); v.otros = fd.get('ot_' + oid) || '';
+  });
+}
+function pdToggle(oid) { pdLeer(); const v = state.parteDia.sel[oid]; const o = state.parteDia.data.obras.find(x => x.id === oid); if (!v || (o && o.cargada) || v.enviada) return; v.on = !v.on; pdRender(); }
+function pdCambioEtapa(oid) { pdLeer(); state.parteDia.sel[oid].tareasIds = []; pdRender(); }
+async function pdFotos(oid, input) { pdLeer(); const v = state.parteDia.sel[oid]; const files = Array.from(input.files || []).slice(0, Math.max(0, 12 - v.fotos.length)); input.value = ''; try { for (const f of files) v.fotos.push(await comprimirImagenParaVisita(f)); } catch (e) { showToast(e.message); } pdRender(); }
+function pdQuitarFoto(oid, i) { pdLeer(); state.parteDia.sel[oid].fotos.splice(i, 1); pdRender(); }
+async function pdNoTrabaje() {
+  const s = state.parteDia; if (!s || s.enviando) return;
+  if (!confirm(`¿Confirmás que el ${obFecha(s.data.fecha)} no trabajaste en ninguna obra?`)) return;
+  try { await api('POST', '/api/obras/parte-dia', { fecha: s.data.fecha, estado: 'no_trabajo' }); pdCerrar('Listo, quedó registrado que no trabajaste en obra.'); } catch (e) { showToast(e.message); }
+}
+function pdCerrar(msg) { state.modal = null; state.parteDia = null; state.obrasPend = null; state.obras = null; state.obraDet = null; state.view = 'obras'; render(); if (msg) showToast(msg); }
+async function pdEnviar(ev) {
+  ev.preventDefault(); pdLeer(); const s = state.parteDia; if (!s || s.enviando) return false;
+  const d = s.data, elegidas = d.obras.filter(o => s.sel[o.id].on && !s.sel[o.id].enviada);
+  if (!elegidas.length) return showToast('Tildá al menos una obra, o tocá “Hoy no trabajé en obra”.'), false;
+  for (const o of elegidas) { const v = s.sel[o.id]; if (!v.personas.length && !v.otros.trim()) return showToast(`Marcá quién fue en ${o.nombre}.`), false; }
+  s.enviando = true; const btn = ev.target.querySelector('button[type=submit]'); if (btn) btn.disabled = true;
+  let fallas = 0, fotosFalla = 0;
+  for (const o of elegidas) {
+    const v = s.sel[o.id];
+    const personas = v.personas.map(id => { const e = d.equipo.find(x => String(x.id) === String(id)); return e ? { usuarioId: e.id, nombre: e.nombre } : null; }).filter(Boolean)
+      .concat(v.otros.split(',').map(x => x.trim()).filter(Boolean).map(nombre => ({ nombre })));
+    try {
+      let r = await api('POST', `/api/obras/${o.id}/jornadas`, { fecha: d.fecha, etapaId: v.etapaId || null, horas: v.horas, personas, tareasIds: v.tareasIds, tareasRealizadas: '', observaciones: v.obs });
+      v.enviada = true;
+      for (let i = 0; i < v.fotos.length; i++) { try { r = await api('POST', `/api/obras/jornadas/${r.jornadaId}/fotos`, { dataUrl: v.fotos[i] }); } catch (e) { fotosFalla++; } }
+    } catch (e) { fallas++; showToast(`${o.nombre}: ${e.message}`); }
+  }
+  s.enviando = false;
+  if (fallas) { pdRender(); return false; }
+  pdCerrar(fotosFalla ? `Parte enviado, pero ${fotosFalla} foto(s) no se pudieron subir.` : '¡Parte enviado! Gracias.');
+  return false;
+}
+function renderParteDiaModal() {
+  const s = state.parteDia; if (!s) return ''; const d = s.data;
+  const esHoy = d.fecha === d.hoy;
+  const card = o => {
+    const v = s.sel[o.id], bloq = o.cargada || v.enviada;
+    const et = o.etapas.find(e => String(e.id) === String(v.etapaId)); const pend = et ? et.tareas.filter(t => !t.hecha) : [];
+    const mini = v.on ? `<div class="pd-mini">
+      ${o.etapas.length > 1 ? `<div class="field"><label>Etapa</label><select name="et_${o.id}" onchange="pdCambioEtapa('${o.id}')">${o.etapas.map(e => `<option value="${e.id}" ${String(v.etapaId) === String(e.id) ? 'selected' : ''}>${escapeHtml(e.nombre)}</option>`).join('')}</select></div>` : o.etapas.length ? `<input type="hidden" name="et_${o.id}" value="${o.etapas[0].id}">` : ''}
+      ${pend.length ? `<div class="field"><label>¿Qué terminaste?</label><div class="ob-picks col">${pend.map(t => `<label class="ob-pick"><input type="checkbox" name="ta_${o.id}" value="${t.id}" ${v.tareasIds.includes(t.id) ? 'checked' : ''}><span>${escapeHtml(t.texto)}</span></label>`).join('')}</div></div>` : ''}
+      <div class="field"><label>Horas trabajadas</label><input type="number" name="ho_${o.id}" min="0" max="24" step="0.25" value="${escapeHtml(String(v.horas))}" placeholder="Ej: 4"></div>
+      <div class="field"><label>Con quién</label><div class="ob-picks">${d.equipo.map(u => `<label class="ob-pick"><input type="checkbox" name="pe_${o.id}" value="${u.id}" ${v.personas.map(String).includes(String(u.id)) ? 'checked' : ''}><span>${escapeHtml(u.nombre)}</span></label>`).join('')}</div><input name="ot_${o.id}" value="${escapeHtml(v.otros)}" placeholder="Otra persona (si fue alguien más)" style="margin-top:8px"></div>
+      <div class="field"><label>Observaciones (opcional)</label><textarea name="ob_${o.id}" rows="2" maxlength="4000" placeholder="Pendientes, problemas, lo que faltó…">${escapeHtml(v.obs)}</textarea></div>
+      <div class="field"><label>Fotos (${v.fotos.length}/12)</label><div class="ob-thumbs edit">${v.fotos.map((src, i) => `<div class="ob-th"><img src="${src}" alt="Foto"><button type="button" onclick="pdQuitarFoto('${o.id}',${i})" aria-label="Quitar">${iconoLucide('x')}</button></div>`).join('')}${v.fotos.length < 12 ? `<label class="ob-th add">${iconoLucide('camera')}<span>Agregar</span><input type="file" accept="image/*" multiple hidden onchange="pdFotos('${o.id}',this)"></label>` : ''}</div></div></div>` : '';
+    return `<div class="pd-card ${v.on ? 'on' : ''} ${bloq ? 'done' : ''}"><div class="pd-head" onclick="pdToggle('${o.id}')"><span class="pd-chk">${iconoLucide('check')}</span>
+      <div class="pd-t"><b>${escapeHtml(o.nombre)}</b><small>${bloq ? 'Parte ya cargado' : (o.etapas.find(e => String(e.id) === String(o.etapaActual)) || {}).nombre ? 'Etapa: ' + escapeHtml(o.etapas.find(e => String(e.id) === String(o.etapaActual)).nombre) : escapeHtml(o.cliente)}</small></div>
+      ${o.agendada && !bloq ? '<span class="ob-estado ob-e-planificada">Agendada</span>' : bloq ? `<span class="ob-estado ob-e-terminada">Cargado</span>` : ''}</div>${mini}</div>`;
+  };
+  const n = d.obras.filter(o => s.sel[o.id].on && !s.sel[o.id].enviada).length;
+  return `<div class="modal-backdrop"><div class="modal ob-modal pd-modal"><h2>Parte ${esHoy ? 'de hoy' : 'del ' + obFecha(d.fecha, true)}</h2>
+    <p class="sub">${esHoy ? obFecha(d.fecha) + ' · ' : ''}¿A cuáles obras fuiste? Tildá y completá.</p>
+    ${d.estado === 'no_trabajo' ? '<div class="ob-notas">Habías marcado que este día no trabajaste en obra. Si cargás un parte, se corrige solo.</div>' : ''}
+    <form id="pd-form" onsubmit="return pdEnviar(event)">
+      ${d.obras.length ? d.obras.map(card).join('') : '<div class="empty-state">No hay obras activas para cargar.</div>'}
+      <div class="modal-actions pd-acc"><button type="button" class="btn btn-ghost" onclick="state.parteDia=null;closeModal()">Más tarde</button><button type="submit" class="btn btn-primary rm-ok">${iconoLucide('check')} Enviar parte${n ? ` (${n})` : ''}</button></div>
+      ${d.estado !== 'trabajo' ? `<button type="button" class="btn btn-ghost pd-nt" onclick="pdNoTrabaje()">Hoy no trabajé en obra</button>`.replace('Hoy no', esHoy ? 'Hoy no' : 'Ese día no') : ''}</form></div></div>`;
+}
+/* Agenda opcional */
+async function agAbrir(fecha) {
+  try {
+    const d = await api('GET', '/api/obras/agenda' + (fecha ? '?fecha=' + fecha : ''));
+    const sel = {}; d.usuarios.forEach(u => { sel[u.id] = (d.asignaciones[u.id] || []).map(String); });
+    state.agendaForm = { ...d, sel }; state.modal = 'obra-agenda'; render();
+  } catch (e) { showToast(e.message); }
+}
+function agFecha(v) { if (v) agAbrir(v); }
+function agToggle(uid, oid) { const s = state.agendaForm.sel; const l = s[uid] || (s[uid] = []); const i = l.indexOf(oid); if (i >= 0) l.splice(i, 1); else l.push(oid); const m = document.querySelector('.ag-modal'); const y = m ? m.scrollTop : 0; render(); const m2 = document.querySelector('.ag-modal'); if (m2) m2.scrollTop = y; }
+async function agGuardar() {
+  const f = state.agendaForm; if (!f) return;
+  try { await api('PUT', '/api/obras/agenda', { fecha: f.fecha, asignaciones: f.sel }); state.modal = null; state.agendaForm = null; render(); showToast('Agenda guardada.'); } catch (e) { showToast(e.message); }
+}
+function renderAgendaModal() {
+  const f = state.agendaForm; if (!f) return '';
+  return `<div class="modal-backdrop" onclick="if(event.target===this) closeModal()"><div class="modal ob-modal ag-modal"><h2>Agenda</h2>
+    <p class="sub">Opcional. Marcá a qué obras va cada uno en esa fecha: el parte del día les llega con esas obras ya tildadas. Si no cargás nada, cada uno elige al cierre.</p>
+    <div class="field"><label>Fecha</label><input type="date" value="${f.fecha}" min="${obHoy()}" onchange="agFecha(this.value)"></div>
+    ${f.usuarios.length ? f.usuarios.map(u => `<div class="pd-card on"><div class="pd-t" style="padding:10px 12px"><b>${escapeHtml(u.nombre)}</b>${u.tiene_telegram ? '' : '<small style="color:var(--stamp-amber)">Sin Telegram vinculado: no recibe los avisos</small>'}</div>
+      <div class="chips" style="padding:0 12px 12px">${f.obras.length ? f.obras.map(o => `<button type="button" class="chip ${(f.sel[u.id] || []).includes(String(o.id)) ? 'on' : ''}" onclick="agToggle('${u.id}','${o.id}')">${escapeHtml(o.nombre)}</button>`).join('') : '<small>No hay obras activas.</small>'}</div></div>`).join('') : '<div class="empty-state">Ningún usuario tiene acceso a Obras todavía.</div>'}
+    <div class="modal-actions"><button type="button" class="btn btn-ghost" onclick="closeModal()">Cancelar</button><button type="button" class="btn btn-primary" onclick="agGuardar()">Guardar agenda</button></div></div></div>`;
+}
+/* Alcance */
+function obAlcanceAbrir() { state.alcanceForm = { texto: '', limpiar: false }; state.modal = 'obra-alcance'; render(); }
+async function obAlcanceGuardar(ev) {
+  ev.preventDefault(); const fd = new FormData(ev.target); const texto = fd.get('texto');
+  if (!texto.trim()) return showToast('Pegá al menos una línea del alcance.'), false;
+  try { const d = await api('POST', `/api/obras/${state.obraId}/alcance`, { texto, limpiarVacias: fd.get('limpiar') === 'on' }); obActualizar(d); state.modal = null; obRender(); showToast(`Se agregaron ${d.alcanceCreado.etapas} etapa(s) y ${d.alcanceCreado.tareas} tarea(s).`); } catch (e) { showToast(e.message); }
+  return false;
+}
+function renderAlcanceModal() {
+  return `<div class="modal-backdrop" onclick="if(event.target===this) closeModal()"><div class="modal ob-modal"><h2>Cargar alcance de la cotización</h2>
+    <p class="sub">Pegá una línea por tarea. Una línea en MAYÚSCULAS abre una etapa nueva. Lo que ya existe no se duplica.</p>
+    <form onsubmit="return obAlcanceGuardar(event)"><div class="field"><textarea name="texto" rows="10" placeholder="CANALIZACIÓN&#10;Tendido de caño 1° a 3° piso&#10;Cajas de paso en cada piso&#10;CABLEADO&#10;Cable UTP Cat6 a 8 cámaras"></textarea></div>
+    <label class="ob-pick" style="margin-bottom:12px"><input type="checkbox" name="limpiar"><span>Quitar las etapas vacías que no figuren en el alcance</span></label>
+    <div class="modal-actions"><button type="button" class="btn btn-ghost" onclick="closeModal()">Cancelar</button><button type="submit" class="btn btn-primary">Crear etapas y tareas</button></div></form></div></div>`;
+}
+/* Tablero */
+function renderObrasPendientes() {
+  const p = state.obrasPend; if (!p) return '';
+  const gest = esGestorObras(), hoy = obHoy();
+  if (!gest) {
+    if (!p.atrasados.length) return '';
+    return `<div class="ob-sec"><h3>Tus partes pendientes</h3></div><div class="ob-jors" style="margin-bottom:18px">${p.atrasados.map(x => `<div class="ob-pend"><div style="flex:1"><b>${obFecha(x.fecha)}</b><br><small>Parte del día sin cargar</small></div><button class="btn btn-primary sm" onclick="abrirParteDia('${x.fecha}')">Completar parte</button></div>`).join('')}</div>`;
+  }
+  const chip = x => x.estado === 'trabajo' ? '<span class="ob-estado ob-e-terminada">Cargó parte</span>' : x.estado === 'no_trabajo' ? '<span class="ob-estado ob-e-planificada">No trabajó en obra</span>' : x.estado === 'espera' ? '<span class="ob-estado ob-e-planificada">Aún no es la hora</span>' : `<span class="ob-estado ob-e-anulado">Sin respuesta${x.avisos ? ' · avisado' : ''}</span>`;
+  const filas = p.personas.map(x => `<div class="ob-pend ${x.estado === 'pendiente' ? '' : 'a ok'}"><div style="flex:1"><b>${escapeHtml(x.nombre)}</b> ${chip(x)}<br><small>${x.obras.length ? x.obras.map(escapeHtml).join(' · ') : (x.tiene_telegram ? '—' : 'Sin Telegram vinculado: no recibe los avisos')}</small></div></div>`).join('');
+  const resp = p.personas.filter(x => x.estado === 'trabajo' || x.estado === 'no_trabajo').length;
+  return `<div class="ob-sec"><h3>Partes de hoy</h3><small>${p.personas.length ? `${resp} de ${p.personas.length} respondieron` : ''}</small></div><div class="ob-jors" style="margin-bottom:18px">
+    ${filas || '<div class="empty-state">Ningún instalador tiene acceso a Obras todavía. Habilitalo desde Usuarios.</div>'}
+    ${p.atrasados.map(x => `<div class="ob-pend"><div style="flex:1"><b>${escapeHtml(x.nombre)}</b> <span class="ob-estado ob-e-anulado">Sin parte del ${obFecha(x.fecha, true)}</span></div></div>`).join('')}
+    ${p.sinMovimiento.map(o => `<div class="ob-pend a" onclick="abrirObra('${o.id}')" style="cursor:pointer"><div style="flex:1"><b>${escapeHtml(o.nombre)}</b> <span class="ob-estado ob-e-pausada">${o.dias} días sin movimiento</span></div></div>`).join('')}</div>`;
+}
 function renderActiveModal() {
+  if (state.modal === 'obra-agenda') return renderAgendaModal();
+  if (state.modal === 'obra-alcance') return renderAlcanceModal();
+  if (state.modal === 'parte-dia') return renderParteDiaModal();
   if (state.modal === 'obra-remito') return renderRemitoModal();
   if (state.modal === 'obra-remito-ver') return renderRemitoVerModal();
   if (state.modal === 'obra-form') return renderObraFormModal();
