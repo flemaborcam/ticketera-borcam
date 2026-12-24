@@ -3970,6 +3970,7 @@ async function submitConfiguracion(ev) {
     avisoFindeActivo: fd.get('avisoFindeActivo') === 'on', avisoFindeMensaje: fd.get('avisoFindeMensaje').trim(),
     avisoFueraHorarioActivo: fd.get('avisoFueraHorarioActivo') === 'on', avisoFueraHorarioMensaje: fd.get('avisoFueraHorarioMensaje').trim(),
     avisoFueraHorarioInicio: fd.get('avisoFueraHorarioInicio'), avisoFueraHorarioFin: fd.get('avisoFueraHorarioFin'),
+    avisoVacacionesActivo: fd.get('avisoVacacionesActivo') === 'on', avisoVacacionesDesde: fd.get('avisoVacacionesDesde') || '', avisoVacacionesRegreso: fd.get('avisoVacacionesRegreso') || '', avisoVacacionesMensaje: (fd.get('avisoVacacionesMensaje') || '').trim(),
     telegramActivo: fd.get('telegramActivo') === 'on', telegramChatId: fd.get('telegramChatId').trim(),
     seguimientoActivo: fd.get('seguimientoActivo') === 'on',
     seguimientoDiasRecordatorio: Number(fd.get('seguimientoDiasRecordatorio')) || 2,
@@ -4905,7 +4906,7 @@ function renderShell(inner) {
     </aside>
     <div class="main">
       <div class="topbar">${state.view !== 'dashboard' ? `<button class="nav-btn" style="color:#fff;width:34px;height:34px;padding:0;flex:none;justify-content:center;border-radius:50%;background:rgba(255,255,255,.14);margin-right:10px;" onclick="volverAtras()" title="Volver" aria-label="Volver"><span style="font-size:19px;line-height:1;">&#8592;</span></button>` : ''}<div class="brand-mark">${logoSvg('white')}<span class="name">Sistema de Tickets</span></div><button class="nav-btn" style="color:#fff" onclick="logout()">Salir</button></div>
-      <div class="content">${inner}</div>
+      <div class="content">${renderBannerVacaciones()}${inner}</div>
       <div class="bottomnav">${navItemsBottom(state.view)}</div>
     </div>
   </div>
@@ -6483,6 +6484,49 @@ function configStyleTag() {
     :root[data-theme="dark"] .card-peligro .hint-text{color:var(--ink-soft) !important;}
   </style>`;
 }
+ICONOS_LUCIDE['plane'] = '<path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z" />';
+/* Aviso de vacaciones / oficina cerrada */
+const VAC_MENSAJE_BASE = 'Estamos de vacaciones y nuestra oficina permanece cerrada. Recibimos tu consulta y te responderemos a nuestro regreso, el {regreso}. ¡Gracias por tu paciencia!';
+function vacFechaLarga(iso) { if (!/^\d{4}-\d{2}-\d{2}$/.test(iso || '')) return '(fecha de regreso)'; const d = new Date(iso + 'T12:00:00Z'); return `${d.toLocaleDateString('es-UY', { weekday: 'long', timeZone: 'UTC' })} ${iso.split('-').reverse().join('/')}`; }
+function vacSumaDias(iso, n) { const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+function vacTextoVista(msg, regreso, desde) { return (msg.trim() || VAC_MENSAJE_BASE).replace(/\{regreso\}/gi, vacFechaLarga(regreso)).replace(/\{desde\}/gi, desde ? desde.split('-').reverse().join('/') : ''); }
+function vacInfoTexto(desde, regreso) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(regreso || '')) return 'Elegí la fecha de regreso para activar el aviso.';
+  return `Se avisa ${desde ? 'desde el ' + desde.split('-').reverse().join('/') : 'desde ahora'} hasta el ${vacFechaLarga(vacSumaDias(regreso, -1))}. El ${vacFechaLarga(regreso)} se atiende normal.`;
+}
+function vacRefrescar() {
+  const g = id => document.getElementById(id); if (!g('vac-vista')) return;
+  const regreso = g('vac-regreso').value, desde = g('vac-desde').value, msg = g('vac-msg').value;
+  g('vac-vista-txt').textContent = vacTextoVista(msg, regreso, desde);
+  g('vac-info').textContent = vacInfoTexto(desde, regreso);
+}
+function vacAtajo(semanas) { const d = document.getElementById('vac-desde'), r = document.getElementById('vac-regreso'); const base = d.value || new Date().toISOString().slice(0, 10); r.value = vacSumaDias(base, semanas * 7); vacRefrescar(); }
+function vacInsertar() { const t = document.getElementById('vac-msg'); const i = t.selectionStart || t.value.length; t.value = t.value.slice(0, i) + '{regreso}' + t.value.slice(t.selectionEnd || i); t.focus(); vacRefrescar(); }
+function renderBannerVacaciones() {
+  const c = cache.configuracion; if (!c || !c.avisoVacacionesVigente) return '';
+  const u = currentUser();
+  return `<div class="vac-bar" role="status">${iconoLucide('plane')}<span>Aviso de vacaciones activo · volvemos el ${escapeHtml(vacFechaLarga(c.avisoVacacionesRegreso))}</span>${u && u.es_superadmin ? `<a href="#" onclick="state.configTab='notificaciones';go('configuracion');return false;">Editar</a>` : ''}</div>`;
+}
+function renderTarjetaVacaciones(c) {
+  const hoy = new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10);
+  const estado = c.avisoVacacionesVigente ? '<span class="vac-pill on">Activo ahora</span>' : c.avisoVacacionesActivo && c.avisoVacacionesDesde > hoy ? '<span class="vac-pill prog">Programado</span>' : '<span class="vac-pill off">Desactivado</span>';
+  const mensaje = c.avisoVacacionesMensaje || '';
+  return `<div class="card card-narrow vac-card" style="max-width:560px;">
+    <div class="vac-hd"><div class="vac-ic">${iconoLucide('plane')}</div><div><b>Aviso de vacaciones / oficina cerrada</b><small>Reemplaza a los avisos de fin de semana y fuera de horario mientras esté vigente</small></div>${estado}</div>
+    <label class="switch-row"><input type="checkbox" name="avisoVacacionesActivo" ${c.avisoVacacionesActivo ? 'checked' : ''}> Activar aviso de vacaciones</label>
+    <div class="field-row">
+      <div class="field"><label>Cerramos desde</label><input type="date" id="vac-desde" name="avisoVacacionesDesde" value="${escapeHtml(c.avisoVacacionesDesde || '')}" oninput="vacRefrescar()"></div>
+      <div class="field"><label>Volvemos el</label><input type="date" id="vac-regreso" name="avisoVacacionesRegreso" value="${escapeHtml(c.avisoVacacionesRegreso || '')}" oninput="vacRefrescar()"></div>
+    </div>
+    <div class="vac-chips"><button type="button" class="vac-chip" onclick="vacAtajo(1)">+ 1 semana</button><button type="button" class="vac-chip" onclick="vacAtajo(2)">+ 2 semanas</button><button type="button" class="vac-chip" onclick="vacAtajo(3)">+ 3 semanas</button></div>
+    <div class="hint-text" id="vac-info" style="margin:-2px 0 12px;">${escapeHtml(vacInfoTexto(c.avisoVacacionesDesde, c.avisoVacacionesRegreso))}</div>
+    <div class="field"><label>Mensaje para el cliente</label><textarea id="vac-msg" name="avisoVacacionesMensaje" oninput="vacRefrescar()" placeholder="${escapeHtml(VAC_MENSAJE_BASE)}">${escapeHtml(mensaje)}</textarea></div>
+    <div class="vac-chips"><button type="button" class="vac-chip" onclick="vacInsertar()">Insertar {regreso}</button></div>
+    <div class="field"><label>Así lo recibe el cliente</label>
+      <div class="vac-mail" id="vac-vista"><div class="vac-mail-t">Asunto: [T-0123] Consulta por cámaras</div><div class="vac-mail-b" id="vac-vista-txt">${escapeHtml(vacTextoVista(mensaje, c.avisoVacacionesRegreso || '', c.avisoVacacionesDesde || ''))}</div></div>
+      <div class="hint-text" style="margin-top:6px;">Se manda una sola vez por ticket durante el cierre. El día de regreso ya se atiende normal. Dejá el mensaje vacío para usar el texto de ejemplo.</div></div>
+  </div>`;
+}
 function configSectionHead(icon, title, hint) {
   return `<div class="config-section-head">
       <div class="config-section-icon">${icon}</div>
@@ -7728,6 +7772,8 @@ function renderConfiguracion() {
           <div id="resultado-seguimiento" style="margin-top:8px;"></div>
         </div>
       </div>
+
+      <div style="${tab === 'notificaciones' ? '' : 'display:none;'}">${renderTarjetaVacaciones(c)}</div>
 
       <div class="card card-narrow" style="max-width:560px;${tab === 'notificaciones' ? '' : 'display:none;'}">
         ${configSectionHead('🔔', 'Aviso automático de fin de semana', 'Los sábados y domingos, cuando llega un mensaje nuevo, el sistema responde solo con este texto (una vez por día por ticket).')}

@@ -3632,6 +3632,9 @@ app.get('/api/configuracion', requireStaff, async (req, res) => {
     avisoFindeActivo: c.aviso_finde_activo !== false, avisoFindeMensaje: c.aviso_finde_mensaje,
     avisoFueraHorarioActivo: c.aviso_fuera_horario_activo !== false, avisoFueraHorarioMensaje: c.aviso_fuera_horario_mensaje,
     avisoFueraHorarioInicio: c.aviso_fuera_horario_inicio || '09:00', avisoFueraHorarioFin: c.aviso_fuera_horario_fin || '18:00',
+    avisoVacacionesActivo: !!c.aviso_vacaciones_activo, avisoVacacionesMensaje: c.aviso_vacaciones_mensaje || '',
+    avisoVacacionesDesde: fechaAviso(c.aviso_vacaciones_desde), avisoVacacionesRegreso: fechaAviso(c.aviso_vacaciones_regreso),
+    avisoVacacionesVigente: vacacionesVigentes(c),
     telegramActivo: !!c.telegram_activo, telegramChatId: c.telegram_chat_id || '',
     telegramConfiguradoServidor: !!process.env.TELEGRAM_BOT_TOKEN,
     seguimientoActivo: c.seguimiento_activo !== false,
@@ -3685,6 +3688,14 @@ app.put('/api/configuracion', requireStaff, requireSuperadmin, async (req, res) 
       b.smtpPasswordMant || '', encrypt(b.smtpPasswordMant || '')
     ]
   );
+  if (b.avisoVacacionesActivo !== undefined) {
+    const fd = v => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? v : null);
+    const desde = fd(b.avisoVacacionesDesde), regreso = fd(b.avisoVacacionesRegreso);
+    if (b.avisoVacacionesActivo && !regreso) return bad(res, 'Para activar el aviso de vacaciones indicá la fecha de regreso.');
+    if (b.avisoVacacionesActivo && desde && regreso <= desde) return bad(res, 'La fecha de regreso tiene que ser posterior a la fecha de inicio.');
+    await pool.query('update configuracion set aviso_vacaciones_activo=$1, aviso_vacaciones_desde=$2::text, aviso_vacaciones_regreso=$3::text, aviso_vacaciones_mensaje=$4 where id=1',
+      [!!b.avisoVacacionesActivo, desde, regreso, String(b.avisoVacacionesMensaje || '').slice(0, 2000)]);
+  }
   ok(res, { ok: true });
 });
 // Prueba las credenciales guardadas sin activar el polling — para verificar antes de confiar en la conexión
@@ -5823,12 +5834,52 @@ app.delete('/api/documentos/:id', requireStaff, async (req, res) => {
   await pool.query('delete from documentos_edificio where id=$1', [req.params.id]);
   ok(res, { ok: true });
 });
+/* Aviso de vacaciones / cierre de la oficina: mientras está vigente, reemplaza a los avisos de fin de semana y fuera de horario */
+pool.query(`alter table configuracion add column if not exists aviso_vacaciones_activo boolean not null default false,
+  add column if not exists aviso_vacaciones_desde text, add column if not exists aviso_vacaciones_regreso text, add column if not exists aviso_vacaciones_mensaje text`)
+  .catch(e => console.error('No se pudo migrar el aviso de vacaciones:', e.message));
 /* ---------------- Recepción real de correo (IMAP) ---------------- */
 function esFinDeSemanaUruguay() {
   const dia = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Montevideo', weekday: 'short' }).format(new Date());
   return dia === 'Sat' || dia === 'Sun';
 }
+const fechaUY = (d = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Montevideo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+const fechaCortaUY = iso => (iso ? String(iso).slice(0, 10).split('-').reverse().join('/') : '');
+const diaSemanaUY = iso => new Intl.DateTimeFormat('es-UY', { timeZone: 'UTC', weekday: 'long' }).format(new Date(String(iso).slice(0, 10) + 'T12:00:00Z'));
+// Las fechas se guardan como texto AAAA-MM-DD (sin zona horaria, así no se corre un día).
+// Vigente desde "desde" (inclusive) hasta el día anterior a "regreso": el día del regreso ya se atiende normal
+const fechaAviso = v => (/^\d{4}-\d{2}-\d{2}/.test(String(v || '')) ? String(v).slice(0, 10) : '');
+function vacacionesVigentes(cfg) {
+  if (!cfg || !cfg.aviso_vacaciones_activo) return false;
+  const hoy = fechaUY(), desde = fechaAviso(cfg.aviso_vacaciones_desde), regreso = fechaAviso(cfg.aviso_vacaciones_regreso);
+  return !!regreso && (!desde || hoy >= desde) && hoy < regreso;
+}
+function textoAvisoVacaciones(cfg) {
+  const regreso = fechaAviso(cfg.aviso_vacaciones_regreso);
+  const base = (cfg.aviso_vacaciones_mensaje || '').trim() || 'Estamos de vacaciones y nuestra oficina permanece cerrada. Recibimos tu consulta y te responderemos a nuestro regreso, el {regreso}. ¡Gracias por tu paciencia!';
+  return base.replace(/\{regreso\}/gi, `${diaSemanaUY(regreso)} ${fechaCortaUY(regreso)}`).replace(/\{desde\}/gi, fechaCortaUY(fechaAviso(cfg.aviso_vacaciones_desde)));
+}
+// Devuelve true si el aviso de vacaciones está vigente (lo haya mandado ahora o ya lo hubiera mandado antes en este ticket)
+async function aplicarAvisoVacaciones(ticketId) {
+  const cfg = await getConfig();
+  if (!vacacionesVigentes(cfg)) return false;
+  const desde = fechaAviso(cfg.aviso_vacaciones_desde) || '1970-01-01';
+  const yaEnviado = await pool.query(
+    `select 1 from mensajes where ticket_id=$1 and autor='Aviso automático · Vacaciones' and (fecha at time zone 'America/Montevideo')::date >= $2::date limit 1`,
+    [ticketId, desde]
+  );
+  if (yaEnviado.rows.length) return true; // una sola vez por ticket durante el cierre, para no llenar de avisos a quien conversa varios días
+  const mensaje = textoAvisoVacaciones(cfg);
+  await pool.query(
+    `insert into mensajes (ticket_id, tipo, autor, cuerpo, automatico) values ($1,'saliente','Aviso automático · Vacaciones',$2,true)`,
+    [ticketId, mensaje]
+  );
+  const ctx = await contextoTicket(ticketId);
+  await enviarEmailReal({ to: ctx.remitente_email, cc: ctx.ccs, subject: `[${ctx.numero}] ${ctx.asunto}`, text: mensaje, esAutomatico: true, ticketId });
+  return true;
+}
 async function aplicarAvisoFinDeSemana(ticketId) {
+  if (await aplicarAvisoVacaciones(ticketId)) return; // cierre por vacaciones: este aviso reemplaza a los otros dos
   if (!esFinDeSemanaUruguay()) return;
   const cfg = await getConfig();
   if (cfg.aviso_finde_activo === false) return;
@@ -5863,6 +5914,7 @@ function esFueraDeHorarioLaboral(cfg) {
 }
 async function aplicarAvisoFueraHorario(ticketId) {
   const cfg = await getConfig();
+  if (vacacionesVigentes(cfg)) return;
   if (cfg.aviso_fuera_horario_activo === false) return;
   if (!esFueraDeHorarioLaboral(cfg)) return;
   const yaEnviado = await pool.query(
