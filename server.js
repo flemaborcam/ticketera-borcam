@@ -5733,6 +5733,12 @@ app.post('/api/portal/tickets/:id/mensajes', requireClientePortalOApiKey, async 
     const edificio = (await pool.query('select nombre from clientes where id=$1', [t.cliente_id])).rows[0];
     cliente.nombre = `${cliente.nombre} (Administración de ${edificio ? edificio.nombre : 'edificio'})`;
   }
+  // Respuesta de un residente desde EspacioComún: si viene por API key y el mail coincide con el
+  // remitente del ticket, se firma con el nombre del remitente del ticket
+  const emailRespuesta = req.clienteIdExterno ? String(req.body.remitenteEmail || '').trim().toLowerCase() : '';
+  if (emailRespuesta && emailRespuesta === String(t.remitente_email || '').trim().toLowerCase()) {
+    cliente.nombre = t.remitente_nombre || cliente.nombre;
+  }
   const adjuntosProcesados = await procesarAdjuntosBase64(id, req.body.adjuntos);
   await pool.query(`insert into mensajes (ticket_id, tipo, autor, cuerpo, adjuntos) values ($1,'entrante',$2,$3,$4)`, [id, cliente.nombre, cuerpo, JSON.stringify(adjuntosProcesados)]);
   await pool.query('update tickets set necesita_atencion=true where id=$1', [id]);
