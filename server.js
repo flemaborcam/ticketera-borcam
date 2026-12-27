@@ -845,6 +845,18 @@ async function requireClientePortalOApiKey(req, res, next) {
 function clienteIdDeRequest(req) {
   return req.clienteIdExterno || (req.session && req.session.clienteId);
 }
+// Remitente de un ticket creado desde el portal. Si el pedido viene por API key (integración externa, como
+// EspacioComún) y trae un remitenteEmail válido, el ticket queda a nombre de esa persona (el residente);
+// en cualquier otro caso (portal web con sesión, sin mail, o mail inválido) queda el contacto del cliente.
+function remitenteDeTicketPortal(req, cliente) {
+  const porApi = !!req.clienteIdExterno;
+  const email = porApi ? String((req.body && req.body.remitenteEmail) || '').trim().toLowerCase() : '';
+  if (porApi && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    const nombre = String((req.body && req.body.remitenteNombre) || '').trim().slice(0, 120);
+    return { nombre: nombre || cliente.contacto_nombre || cliente.nombre, email };
+  }
+  return { nombre: cliente.contacto_nombre || cliente.nombre, email: cliente.correo || '' };
+}
 function ok(res, data) { res.json(data); }
 function bad(res, msg, code) { res.status(code || 400).json({ error: msg }); }
 // Una cuenta de portal (por ejemplo, una Administración) puede gestionar varios edificios a la vez.
@@ -5641,8 +5653,7 @@ app.post('/api/portal/tickets', requireClientePortalOApiKey, async (req, res) =>
   if (!edificioId || !ids.includes(edificioId)) return bad(res, 'Elegí para qué edificio es el ticket.');
   const cliente = (await pool.query('select * from clientes where id=$1', [edificioId])).rows[0];
   if (!cliente) return bad(res, 'No encontrado', 404);
-  const remitenteNombre = cliente.contacto_nombre || cliente.nombre;
-  const remitenteEmail = cliente.correo || '';
+  const { nombre: remitenteNombre, email: remitenteEmail } = remitenteDeTicketPortal(req, cliente);
   const numero = await nextTicketNumero();
   const r = await pool.query(
     `insert into tickets (numero, asunto, categoria, prioridad, estado, remitente_nombre, remitente_email, cliente_id, necesita_atencion)
