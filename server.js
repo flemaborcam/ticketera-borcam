@@ -845,6 +845,19 @@ async function requireClientePortalOApiKey(req, res, next) {
 function clienteIdDeRequest(req) {
   return req.clienteIdExterno || (req.session && req.session.clienteId);
 }
+// Remitente de un ticket creado por el portal. Si el pedido viene por API key (EspacioComún) a
+// nombre de un residente y trae su mail, el remitente es ese residente: así le llegan a él las
+// respuestas y EspacioComún le muestra sus propias solicitudes. Si no (portal web, o sin mail
+// válido), queda como siempre: el contacto y el correo del edificio.
+function remitenteDeTicketPortal(req, cliente) {
+  const porApi = !!req.clienteIdExterno;
+  const email = porApi ? String((req.body && req.body.remitenteEmail) || '').trim().toLowerCase() : '';
+  if (porApi && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    const nombre = String((req.body && req.body.remitenteNombre) || '').trim().slice(0, 120);
+    return { nombre: nombre || cliente.contacto_nombre || cliente.nombre, email };
+  }
+  return { nombre: cliente.contacto_nombre || cliente.nombre, email: cliente.correo || '' };
+}
 function ok(res, data) { res.json(data); }
 function bad(res, msg, code) { res.status(code || 400).json({ error: msg }); }
 // Una cuenta de portal (por ejemplo, una Administración) puede gestionar varios edificios a la vez.
@@ -5641,8 +5654,7 @@ app.post('/api/portal/tickets', requireClientePortalOApiKey, async (req, res) =>
   if (!edificioId || !ids.includes(edificioId)) return bad(res, 'Elegí para qué edificio es el ticket.');
   const cliente = (await pool.query('select * from clientes where id=$1', [edificioId])).rows[0];
   if (!cliente) return bad(res, 'No encontrado', 404);
-  const remitenteNombre = cliente.contacto_nombre || cliente.nombre;
-  const remitenteEmail = cliente.correo || '';
+  const { nombre: remitenteNombre, email: remitenteEmail } = remitenteDeTicketPortal(req, cliente);
   const numero = await nextTicketNumero();
   const r = await pool.query(
     `insert into tickets (numero, asunto, categoria, prioridad, estado, remitente_nombre, remitente_email, cliente_id, necesita_atencion)
