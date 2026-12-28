@@ -20,6 +20,17 @@ const ENC_KEY = crypto.createHash('sha256').update(process.env.COOKIE_SECRET || 
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const BUCKET_ADJUNTOS = 'adjuntos';
+// Nombre de archivo seguro para la RUTA en Storage (Supabase rechaza con "InvalidKey" tildes, "¡", "ñ", etc.).
+// Solo cambia la ruta: el nombre original se sigue guardando aparte para mostrarlo en el ticket.
+function nombreParaStorage(nombre) {
+  const original = String(nombre || '').trim();
+  const punto = original.lastIndexOf('.');
+  const tieneExt = punto > 0 && punto < original.length - 1 && original.length - punto <= 12;
+  const limpiar = (t) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/-{2,}/g, '-').replace(/^[-.]+|[-.]+$/g, '');
+  const base = limpiar(tieneExt ? original.slice(0, punto) : original).slice(0, 80);
+  const ext = tieneExt ? limpiar(original.slice(punto + 1)).slice(0, 10) : '';
+  return (base || 'adjunto') + (ext ? '.' + ext : '');
+}
 async function subirArchivoStorage(path, buffer, contentType) {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) throw new Error('Falta configurar SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY.');
   const r = await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET_ADJUNTOS}/${path}`, {
@@ -1537,8 +1548,11 @@ app.post('/api/automatizacion/tickets/:numero/enviar', requireApiAutomatizacion,
     if (!autor) return bad(res, 'La clave no tiene un usuario asignado. Elegilo en Configuración → API ("Actúa como").', 409);
 
     // Un solo envío a la vez por ticket (dos pedidos simultáneos no pueden mandar el mismo correo dos veces).
-    await client.query('select pg_advisory_lock(hashtextextended($1, 0))', ['api-enviar:' + t.id]);
+    // Bloqueo a nivel de transacción (se libera solo al cerrarla): funciona con el pooler de Supabase en modo
+    // transacción, a diferencia de pg_advisory_lock (de sesión), que ahí puede quedar tomado para siempre.
+    await client.query('BEGIN');
     bloqueado = true;
+    await client.query('select pg_advisory_xact_lock(hashtextextended($1, 0))', ['api-enviar:' + t.id]);
     const borrador = (await client.query('select cuerpo, creado from tickets_borradores where ticket_id=$1', [t.id])).rows[0];
     if (!borrador) return bad(res, 'El ticket no tiene borrador para enviar.', 409);
     if (Math.floor(new Date(borrador.creado).getTime()) !== Math.floor(fechaPedida)) return bad(res, 'El borrador cambió desde que lo revisaste ("borrador_creado" no coincide). No se envió nada.', 409);
@@ -1577,7 +1591,7 @@ app.post('/api/automatizacion/tickets/:numero/enviar', requireApiAutomatizacion,
     console.error('Error en POST /api/automatizacion/.../enviar:', e.message);
     if (!res.headersSent) bad(res, 'Error interno al enviar.', 500);
   } finally {
-    if (bloqueado) await client.query('select pg_advisory_unlock(hashtextextended($1, 0))', ['api-enviar:' + t.id]).catch(() => {});
+    if (bloqueado) await client.query('ROLLBACK').catch(() => {}); // solo había lecturas: cerrar la transacción libera el bloqueo
     client.release();
     if (idemReservada && !exito) await pool.query('delete from api_automatizacion_idempotencia where clave=$1', [claveIdem]).catch(() => {});
   }
@@ -2109,7 +2123,7 @@ app.post('/api/tickets/:id/mensajes', requireStaff, async (req, res) => {
         const base64 = (a.dataUrl || '').split(',')[1] || '';
         const mime = (a.dataUrl || '').match(/^data:(.*?);base64,/)?.[1] || 'application/octet-stream';
         const attId = a.id || crypto.randomUUID();
-        const path = `${id}/${attId}-${encodeURIComponent(a.nombre)}`;
+        const path = `${id}/${attId}-${nombreParaStorage(a.nombre)}`;
         await subirArchivoStorage(path, Buffer.from(base64, 'base64'), mime);
         adjuntosProcesados.push({ id: attId, nombre: a.nombre, tipo: a.tipo, mime, size: a.size, path });
       } catch (e) { console.error('Error subiendo adjunto:', e.message); }
@@ -4703,7 +4717,7 @@ app.post('/api/servicios-tecnicos/:id/presupuesto', requireStaff, async (req, re
       const base64 = (a.dataUrl || '').split(',')[1] || '';
       const mime = (a.dataUrl || '').match(/^data:(.*?);base64,/)?.[1] || 'application/octet-stream';
       const adjId = crypto.randomUUID();
-      const path = `servicios/${servicioId}/${adjId}-${encodeURIComponent(a.nombre)}`;
+      const path = `servicios/${servicioId}/${adjId}-${nombreParaStorage(a.nombre)}`;
       await subirArchivoStorage(path, Buffer.from(base64, 'base64'), mime);
       nuevos.push({ id: adjId, nombre: a.nombre, mime, size: a.size, path });
     } catch (e) { console.error('Error subiendo presupuesto:', e.message); }
@@ -5629,7 +5643,7 @@ async function procesarAdjuntosBase64(ticketId, adjuntos) {
       const base64 = (a.dataUrl || '').split(',')[1] || '';
       const mime = (a.dataUrl || '').match(/^data:(.*?);base64,/)?.[1] || 'application/octet-stream';
       const attId = a.id || crypto.randomUUID();
-      const path = `${ticketId}/${attId}-${encodeURIComponent(a.nombre)}`;
+      const path = `${ticketId}/${attId}-${nombreParaStorage(a.nombre)}`;
       await subirArchivoStorage(path, Buffer.from(base64, 'base64'), mime);
       procesados.push({ id: attId, nombre: a.nombre, tipo: a.tipo, mime, size: a.size, path });
     } catch (e) { console.error('Error subiendo adjunto del portal:', e.message); }
@@ -5817,7 +5831,7 @@ app.post('/api/documentos', requireStaff, async (req, res) => {
   const base64 = (dataUrl || '').split(',')[1] || '';
   const mime = (dataUrl || '').match(/^data:(.*?);base64,/)?.[1] || 'application/octet-stream';
   const id = crypto.randomUUID();
-  const storagePath = `documentos/${id}-${encodeURIComponent(nombre)}`;
+  const storagePath = `documentos/${id}-${nombreParaStorage(nombre)}`;
   try {
     const buffer = Buffer.from(base64, 'base64');
     await subirArchivoStorage(storagePath, buffer, mime);
@@ -6111,7 +6125,7 @@ async function procesarCorreoEntrante(parsed) {
     const resultado = [];
     for (const a of adjuntosCrudos) {
       try {
-        const path = `${ticketId}/${a.id}-${encodeURIComponent(a.nombre)}`;
+        const path = `${ticketId}/${a.id}-${nombreParaStorage(a.nombre)}`;
         await subirArchivoStorage(path, a.buffer, a.mime);
         resultado.push({ id: a.id, nombre: a.nombre, tipo: a.tipo, mime: a.mime, size: a.size, path, cid: a.cid });
       } catch (e) { console.error('Error subiendo adjunto de correo real:', e.message); }
