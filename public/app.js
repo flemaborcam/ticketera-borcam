@@ -292,25 +292,6 @@ async function handleLogin(ev) {
   return false;
 }
 
-async function handleRegister(ev) {
-  ev.preventDefault();
-  const fd = new FormData(ev.target);
-  const password = fd.get('password'), password2 = fd.get('password2');
-  if (password !== password2) { state.regError = 'Las contraseñas no coinciden.'; render(); return false; }
-  try {
-    await api('POST', '/api/auth/register', {
-      nombre: fd.get('nombre'), apellido: fd.get('apellido'), telefono: fd.get('telefono'),
-      email: fd.get('email'), cargo: fd.get('cargo'), password
-    });
-    const me = await api('GET', '/api/auth/me');
-    session = me.session; state.regError = ''; state.view = 'dashboard';
-    await loadStaffData();
-    iniciarSondeoDeNotificaciones();
-  } catch (e) { state.regError = e.message; }
-  render();
-  return false;
-}
-
 async function handleRegisterCliente(ev) {
   ev.preventDefault();
   const fd = new FormData(ev.target);
@@ -8966,7 +8947,7 @@ function authBgHtml() {
 const icoMail = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 6 8.5 7 8.5-7"/></svg>`;
 const icoLock = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg>`;
 function renderAuth() {
-  const mode = state.authView || 'login';
+  const mode = ['login', 'register-choice', 'register-cliente'].includes(state.authView) ? state.authView : 'login';
   if (mode === 'login') {
     return `${authStyleTag()}<div class="auth-wrap">${authBgHtml()}<div class="auth-card">
       <div class="auth-card-brand">${logoSvg('white')}</div>
@@ -8988,8 +8969,6 @@ function renderAuth() {
       <h1>Crear cuenta</h1><p class="sub">Contanos primero quién sos, así te llevamos al formulario correcto.</p>
       <button type="button" class="btn btn-primary btn-block" style="margin-bottom:12px;" onclick="goAuth('register-cliente')">Soy cliente</button>
       <div class="hint-text" style="margin:-6px 0 14px;">Para ver tus tickets y responder consultas del servicio técnico.</div>
-      <button type="button" class="btn btn-ghost btn-block" onclick="goAuth('register')">Soy empleado de Borcam</button>
-      <div class="hint-text" style="margin-top:6px;">Para gestionar tickets desde la plataforma interna.</div>
       <div class="auth-toggle">¿Ya tenés cuenta? <button onclick="goAuth('login')">Iniciar sesión</button></div>
       </div>
     </div></div>`;
@@ -9013,22 +8992,6 @@ function renderAuth() {
     </div>
   </div></div>`;
   }
-  return `${authStyleTag()}<div class="auth-wrap">${authBgHtml()}<div class="auth-card">
-    <div class="auth-card-brand">${logoSvg('white')}</div>
-    <div class="auth-card-body">
-    <h1>Crear cuenta de empleado</h1><p class="sub">Registrate para gestionar tickets.</p>
-    <form onsubmit="return handleRegister(event)">
-      <div class="field-row"><div class="field"><label>Nombre</label><input name="nombre" required></div><div class="field"><label>Apellido</label><input name="apellido" required></div></div>
-      <div class="field"><label>Teléfono</label><input name="telefono"></div>
-      <div class="field"><label>Correo electrónico</label><input name="email" type="email" required></div>
-      <div class="field"><label>Cargo</label><select name="cargo" required><option value="" disabled selected>Elegí un cargo</option>${(CAT.CARGOS.length ? CAT.CARGOS : ['Técnico', 'Encargado', 'Administrativo', 'Director']).map(c => `<option value="${c}">${c}</option>`).join('')}</select></div>
-      <div class="field-row"><div class="field"><label>Contraseña</label><input name="password" type="password" required></div><div class="field"><label>Repetir contraseña</label><input name="password2" type="password" required></div></div>
-      ${state.regError ? `<div class="error-text">${escapeHtml(state.regError)}</div>` : ''}
-      <button type="submit" class="btn btn-primary btn-block">Crear cuenta</button>
-    </form>
-    <div class="auth-toggle"><button onclick="goAuth('register-choice')">&larr; Volver</button> · ¿Ya tenés cuenta? <button onclick="goAuth('login')">Iniciar sesión</button></div>
-    </div>
-  </div></div>`;
 }
 
 /* ---------------- Master render ---------------- */

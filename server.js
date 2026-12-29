@@ -1187,22 +1187,8 @@ app.post('/api/auth/login', async (req, res) => {
   }
   bad(res, 'Correo o contraseña incorrectos.', 401);
 });
-app.post('/api/auth/register', async (req, res) => {
-  const { nombre, apellido, telefono, email, cargo, password } = req.body;
-  if (!nombre || !apellido || !email || !password || !cargo) return bad(res, 'Completá todos los campos obligatorios.');
-  if (password.length < 6) return bad(res, 'La contraseña debe tener al menos 6 caracteres.');
-  const existe = (await pool.query('select id from usuarios where lower(email)=$1', [email.toLowerCase()])).rows[0];
-  if (existe) return bad(res, 'Ya existe una cuenta registrada con ese correo.');
-  const hash = bcrypt.hashSync(password, 10);
-  const r = await pool.query(
-    `insert into usuarios (nombre, apellido, telefono, email, password_hash, cargo)
-     values ($1,$2,$3,$4,$5,$6) returning id`,
-    [nombre, apellido, telefono || '', email.toLowerCase(), hash, cargo]
-  );
-  req.session.type = 'staff';
-  req.session.userId = r.rows[0].id;
-  ok(res, { type: 'staff' });
-});
+// (El alta de empleados ya no es pública: se hace solo desde Configuración → Usuarios, con un superadmin
+// logueado — ver POST /api/usuarios.)
 // Registro público de un cliente (portal): a diferencia de /api/clientes (que exige ser staff),
 // este endpoint lo puede usar cualquiera con el link de registro, para que el técnico no tenga
 // que dar de alta él mismo a cada cliente.
