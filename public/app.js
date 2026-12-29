@@ -300,12 +300,16 @@ async function handleRegisterCliente(ev) {
   try {
     await api('POST', '/api/auth/register-cliente', {
       nombre: fd.get('nombre'), direccion: fd.get('direccion'), telefono: fd.get('telefono'),
-      correo: fd.get('correo'), rol: fd.get('rol'), password
+      correo: fd.get('correo'), rol: fd.get('rol'), password, codigo: fd.get('codigo')
     });
     const me = await api('GET', '/api/auth/me');
     session = me.session; state.regError = ''; state.view = 'cliente-dashboard';
     await loadClienteTickets();
-  } catch (e) { state.regError = e.message; }
+  } catch (e) {
+    state.regError = e.message;
+    // Se conserva lo escrito (menos las contraseñas) para que un error no obligue a cargar todo de nuevo.
+    state.regDatos = { nombre: fd.get('nombre'), direccion: fd.get('direccion'), telefono: fd.get('telefono'), correo: fd.get('correo'), rol: fd.get('rol'), codigo: fd.get('codigo') };
+  }
   render();
   return false;
 }
@@ -318,7 +322,7 @@ async function logout() {
   sheetDepth = 0; despuesDePop = null; ultimoHistorialView = null; // el próximo render arranca el historial de nuevo, sin arrastrar la sesión anterior
   render();
 }
-function goAuth(mode) { state.authView = mode; state.authError = ''; state.regError = ''; render(); }
+function goAuth(mode) { state.authView = mode; state.authError = ''; state.regError = ''; state.regDatos = null; render(); }
 const VISTAS_SOLO_SUPERADMIN = ['configuracion', 'usuarios', 'automatizaciones', 'respuestas'];
 function vistaPermitida(view) {
   const u = session && session.usuario;
@@ -8974,17 +8978,19 @@ function renderAuth() {
     </div></div>`;
   }
   if (mode === 'register-cliente') {
-    const rolOptions = (CAT.ROLES_CLIENTE && CAT.ROLES_CLIENTE.length ? CAT.ROLES_CLIENTE : ['Administración', 'Integrante de Comisión', 'Intendente', 'Edificio', 'Apartamento', 'Cliente Particular']).map(r => `<option value="${r}">${r}</option>`).join('');
+    const rd = state.regDatos || {};
+    const rolOptions = (CAT.ROLES_CLIENTE && CAT.ROLES_CLIENTE.length ? CAT.ROLES_CLIENTE : ['Administración', 'Integrante de Comisión', 'Intendente', 'Edificio', 'Apartamento', 'Cliente Particular']).map(r => `<option value="${r}"${rd.rol === r ? ' selected' : ''}>${r}</option>`).join('');
     return `${authStyleTag()}<div class="auth-wrap">${authBgHtml()}<div class="auth-card">
     <div class="auth-card-brand">${logoSvg('white')}</div>
     <div class="auth-card-body">
     <h1>Crear cuenta de cliente</h1><p class="sub">Registrate para ver y responder tus tickets desde el portal.</p>
     <form onsubmit="return handleRegisterCliente(event)">
-      <div class="field"><label>Nombre</label><input name="nombre" required></div>
-      <div class="field"><label>Dirección</label><input name="direccion"></div>
-      <div class="field-row"><div class="field"><label>Teléfono</label><input name="telefono"></div><div class="field"><label>Correo electrónico</label><input name="correo" type="email" required></div></div>
-      <div class="field"><label>Rol</label><select name="rol" required><option value="" disabled selected>Elegí un rol</option>${rolOptions}</select></div>
+      <div class="field"><label>Nombre</label><input name="nombre" required value="${escapeHtml(rd.nombre || '')}"></div>
+      <div class="field"><label>Dirección</label><input name="direccion" value="${escapeHtml(rd.direccion || '')}"></div>
+      <div class="field-row"><div class="field"><label>Teléfono</label><input name="telefono" value="${escapeHtml(rd.telefono || '')}"></div><div class="field"><label>Correo electrónico</label><input name="correo" type="email" required value="${escapeHtml(rd.correo || '')}"></div></div>
+      <div class="field"><label>Rol</label><select name="rol" required><option value="" disabled ${rd.rol ? '' : 'selected'}>Elegí un rol</option>${rolOptions}</select></div>
       <div class="field-row"><div class="field"><label>Contraseña</label><input name="password" type="password" required></div><div class="field"><label>Repetir contraseña</label><input name="password2" type="password" required></div></div>
+      <div class="field"><label>Código de invitación</label><input name="codigo" required autocomplete="off" autocapitalize="characters" placeholder="Te lo pasa Borcam" value="${escapeHtml(rd.codigo || '')}"></div>
       ${state.regError ? `<div class="error-text">${escapeHtml(state.regError)}</div>` : ''}
       <button type="submit" class="btn btn-primary btn-block">Crear cuenta</button>
     </form>

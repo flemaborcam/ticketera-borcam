@@ -1192,8 +1192,28 @@ app.post('/api/auth/login', async (req, res) => {
 // Registro público de un cliente (portal): a diferencia de /api/clientes (que exige ser staff),
 // este endpoint lo puede usar cualquiera con el link de registro, para que el técnico no tenga
 // que dar de alta él mismo a cada cliente.
+// Código de invitación para el registro de clientes: se carga en Render (variable CODIGO_INVITACION_CLIENTES)
+// y Borcam se lo pasa a cada cliente nuevo. Sin la variable el registro queda cerrado. Para que no se pueda
+// adivinar a prueba y error, se limitan los intentos FALLIDOS (en total, por hora).
+const REGISTRO_MAX_FALLIDOS_POR_HORA = 20;
+const registroFallidos = { inicio: Date.now(), cuenta: 0 };
+function normalizarCodigoInvitacion(v) { return String(v || '').replace(/\s+/g, '').toUpperCase(); }
+function codigoInvitacionCorrecto(recibido) {
+  const esperado = normalizarCodigoInvitacion(process.env.CODIGO_INVITACION_CLIENTES);
+  if (!esperado) return false;
+  const h = (t) => crypto.createHash('sha256').update(t).digest();
+  return crypto.timingSafeEqual(h(normalizarCodigoInvitacion(recibido)), h(esperado));
+}
 app.post('/api/auth/register-cliente', async (req, res) => {
-  const { nombre, direccion, telefono, correo, rol, password } = req.body;
+  const { nombre, direccion, telefono, correo, rol, password, codigo } = req.body;
+  // Primero el código (antes de cualquier otra validación, así no se filtra si un correo ya existe).
+  if (!normalizarCodigoInvitacion(process.env.CODIGO_INVITACION_CLIENTES)) return bad(res, 'El registro de clientes está cerrado por ahora. Contactá a Borcam.', 403);
+  if (Date.now() - registroFallidos.inicio > 3600000) { registroFallidos.inicio = Date.now(); registroFallidos.cuenta = 0; }
+  if (registroFallidos.cuenta >= REGISTRO_MAX_FALLIDOS_POR_HORA) return bad(res, 'Hubo demasiados intentos con un código incorrecto. Probá de nuevo en un rato o contactá a Borcam.', 429);
+  if (!codigoInvitacionCorrecto(codigo)) {
+    registroFallidos.cuenta++;
+    return bad(res, 'El código de invitación no es válido. Pedíselo a Borcam.', 403);
+  }
   if (!nombre || !correo || !rol || !password) return bad(res, 'Completá todos los campos obligatorios.');
   if (password.length < 6) return bad(res, 'La contraseña debe tener al menos 6 caracteres.');
   const correoNorm = correo.trim().toLowerCase();
