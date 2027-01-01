@@ -2729,7 +2729,7 @@ async function generarPdfOrdenMantenimiento(servicio, cliente) {
         doc.y += 86;
         doc.fontSize(9).fillColor('#333').font('Helvetica')
           .text(`Firmado por ${servicio.firma_nombre || ''} ${servicio.firma_apellido || ''} — C.I. ${servicio.firma_cedula || '—'}`, M, doc.y);
-        doc.fontSize(8).fillColor('#888').text(`${new Date(servicio.firma_fecha).toLocaleString('es-UY', { timeZone: 'America/Montevideo' })}`, M, doc.y + 12);
+        doc.fontSize(8).fillColor('#888').text(`${new Date(servicio.firma_fecha).toLocaleString('es-UY', { hourCycle: 'h23', timeZone: 'America/Montevideo' })}`, M, doc.y + 12);
       } else if (servicio.firma_sin_firma) {
         doc.fontSize(9).fillColor('#666').font('Helvetica-Oblique')
           .text(`Sin firma del cliente — ${servicio.firma_motivo_sin_firma || 'no había nadie presente.'}`, M, doc.y);
@@ -2791,7 +2791,7 @@ function generarPdfTicket(ticket, clienteNombre) {
       doc.fontSize(15).fillColor(BORCAM_AZUL).font('Helvetica-Bold').text('Ticket de soporte', M, 30, { width: contentW, align: 'right' });
       doc.fontSize(9).fillColor('#555').font('Helvetica')
         .text(`Ticket N° ${ticket.numero}`, M, 52, { width: contentW, align: 'right' })
-        .text(`Exportado: ${new Date().toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo' })}`, M, 64, { width: contentW, align: 'right' });
+        .text(`Exportado: ${new Date().toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' })}`, M, 64, { width: contentW, align: 'right' });
       doc.moveTo(M, 84).lineTo(pageW - M, 84).strokeColor('#ddd').lineWidth(1).stroke();
 
       // Datos del ticket, en recuadro. La pastilla de estado se calcula antes que el ancho del
@@ -2809,7 +2809,7 @@ function generarPdfTicket(ticket, clienteNombre) {
       doc.fontSize(9.5).fillColor('#666').font('Helvetica-Bold').text('CLIENTE', M + 12, infoY + 10);
       doc.fontSize(10.5).fillColor('#000').font('Helvetica').text(clienteNombre || ticket.remitente_nombre || '—', M + 12, infoY + 22);
       doc.fontSize(9).fillColor('#555').font('Helvetica')
-        .text(`Abierto: ${new Date(ticket.creado).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo' })}`, M + 12, infoY + 38);
+        .text(`Abierto: ${new Date(ticket.creado).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' })}`, M + 12, infoY + 38);
       doc.fontSize(9.5).fillColor('#666').font('Helvetica-Bold').text('ASUNTO', M + contentW / 2, infoY + 10, { width: anchoAsunto });
       doc.fontSize(10).fillColor('#000').font('Helvetica').text(ticket.asunto || '', M + contentW / 2, infoY + 22, { width: anchoAsunto });
       doc.roundedRect(pageW - M - estadoAncho, infoY + 10, estadoAncho, 16, 8).fillAndStroke(estadoColor, estadoColor);
@@ -2833,7 +2833,7 @@ function generarPdfTicket(ticket, clienteNombre) {
         const colorBorde = esCliente ? '#E1E4E9' : '#CBDCF9';
         const colorEtiqueta = esCliente ? '#666' : BORCAM_AZUL;
         const texto = limpiarCuerpoTexto(m.cuerpo || '');
-        const encabezado = `${m.autor || (esCliente ? ticket.remitente_nombre : 'Borcam')} · ${new Date(m.fecha).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo' })}`;
+        const encabezado = `${m.autor || (esCliente ? ticket.remitente_nombre : 'Borcam')} · ${new Date(m.fecha).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' })}`;
 
         doc.font('Helvetica-Bold').fontSize(8.5);
         const alturaEncabezado = doc.heightOfString(encabezado, { width: burbujaAncho - 24 });
@@ -3885,7 +3885,7 @@ app.post('/api/agenda/reservar', async (req, res) => {
   try {
     const baseUrl = `${req.protocol}://${req.get('host')}`;
     const linkCancelar = `${baseUrl}/cancelar-cita/${token}`;
-    const fechaFmt = new Date(fechaHora).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo' });
+    const fechaFmt = new Date(fechaHora).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' });
     const html = `<div style="font-family:sans-serif;max-width:480px;">
       <h2 style="color:#0F2A4D;">Turno confirmado</h2>
       <p>Hola ${nombreCliente}, tu turno para la instalación de domótica quedó agendado:</p>
@@ -3972,7 +3972,7 @@ function paginaPublicaEstado(titulo, tipo, encabezado, texto) {
 app.get('/cancelar-cita/:token', async (req, res) => {
   const cita = (await pool.query('select * from citas where token_cancelacion=$1', [req.params.token])).rows[0];
   if (!cita) return res.status(404).send(paginaPublicaEstado('Turno no encontrado', 'err', 'Turno no encontrado', 'Puede que el enlace sea incorrecto o que el turno ya no exista.'));
-  const fechaFmt = new Date(cita.fecha_hora).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo' });
+  const fechaFmt = new Date(cita.fecha_hora).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' });
   if (cita.estado === 'cancelada') return res.send(paginaPublicaEstado('Turno cancelado', 'info', 'Este turno ya estaba cancelado', escapeHtmlSrv(fechaFmt)));
   res.send(paginaPublicaBorcam('Cancelar turno', `<div class="pp-card"><div class="pp-k">Tu turno</div><h1 class="pp-h">¿Querés cancelar este turno?</h1>
     <div class="pp-tr"><span>Fecha</span><b>${escapeHtmlSrv(fechaFmt)}</b></div>
@@ -4202,7 +4202,7 @@ app.get('/aceptar-documento/:token', async (req, res) => {
   if (!a) return res.status(404).send(paginaPublicaEstado('Documento no encontrado', 'err', 'Documento no encontrado', 'Puede que el enlace sea incorrecto o que el documento ya no exista.'));
   const t = (await pool.query('select remitente_nombre, remitente_email from tickets where id=$1', [a.ticket_id])).rows[0] || {};
   if (a.estado === 'aceptado') {
-    const fechaFmt = new Date(a.fecha_aceptacion).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo' });
+    const fechaFmt = new Date(a.fecha_aceptacion).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' });
     return res.send(paginaPublicaEstado('Documento aceptado', 'ok', 'Este documento ya fue aceptado', `Quedó registrada la aceptación de <strong>${escapeHtmlSrv(a.nombre_solicitante || t.remitente_nombre || '')}</strong> el ${escapeHtmlSrv(fechaFmt)}.`));
   }
   res.send(paginaPublicaBorcam(a.documento_nombre, `
@@ -4260,7 +4260,7 @@ app.post('/api/documentos/aceptar/:token', async (req, res) => {
      where id=$8`,
     [ip, nombreSolicitante, documentoIdentidad || '', empresaInstitucion || '', motivoSolicitud, descripcionMaterial || '', medioEntrega || '', a.id]
   );
-  const fechaFmt = new Date().toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo' });
+  const fechaFmt = new Date().toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' });
   await pool.query(
     `insert into mensajes (ticket_id, tipo, autor, cuerpo, automatico) values ($1,'sistema',$2,$3,true)`,
     [a.ticket_id, 'Aceptación de documento',
@@ -4278,7 +4278,7 @@ function fechaAgendadaServicioTexto(s) {
   if (!s || !s.fecha_hora) return '';
   const d = new Date(s.fecha_hora);
   if (isNaN(d.getTime())) return '';
-  const opts = s.todo_el_dia ? { dateStyle: 'full', timeZone: 'America/Montevideo' } : { dateStyle: 'full', timeStyle: 'short', hour12: false, timeZone: 'America/Montevideo' };
+  const opts = s.todo_el_dia ? { dateStyle: 'full', timeZone: 'America/Montevideo' } : { dateStyle: 'full', timeStyle: 'short', hourCycle: 'h23', timeZone: 'America/Montevideo' };
   let txt = d.toLocaleString('es-UY', opts);
   txt = txt.charAt(0).toUpperCase() + txt.slice(1);
   return s.todo_el_dia ? txt + ' (todo el día)' : txt + ' h';
@@ -4300,7 +4300,7 @@ app.get('/aprobar-presupuesto/:token', async (req, res) => {
       <div class="pp-tot"><span>Total a abonar</span><b>${m} ${fmtN(sub + iva)}</b></div>`;
   }).join('');
   if (s.presupuesto_aprobado) {
-    const fechaFmt = new Date(s.presupuesto_aprobado_fecha).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo' });
+    const fechaFmt = new Date(s.presupuesto_aprobado_fecha).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' });
     return res.send(paginaPublicaEstado('Presupuesto aprobado', 'ok', 'Este presupuesto ya fue aprobado', `Quedó registrada tu conformidad el ${escapeHtmlSrv(fechaFmt)}. Ya podemos avanzar con la tarea.`));
   }
   res.send(paginaPublicaBorcam('Presupuesto: ' + s.titulo, `
@@ -6297,7 +6297,7 @@ async function revisarRecordatoriosServicioTecnico() {
          and s.fecha_hora >= now() and s.fecha_hora <= now() + interval '24 hours'`
     )).rows;
     for (const s of filas) {
-      const fechaFmt = new Date(s.fecha_hora).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo' });
+      const fechaFmt = new Date(s.fecha_hora).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' });
       const texto = `⏰ Recordatorio: servicio técnico "${s.titulo}" — ${s.cliente_nombre || 'sin cliente'} — ${fechaFmt}${s.ticket_numero ? ` (ticket ${s.ticket_numero})` : ''}`;
       await enviarTelegram(texto);
       await pool.query('update servicios_tecnicos set recordatorio_enviado=true where id=$1', [s.id]);
@@ -7220,7 +7220,7 @@ async function generarPdfRemito(remito, obra, cliente) {
       doc.fontSize(10).fillColor('#222').font('Helvetica-Bold').text(remito.recibe_nombre || 'Sin firmar', M, y + 92, { width: 260 });
       doc.fontSize(9).font('Helvetica').fillColor('#555');
       if (remito.recibe_cedula) doc.text(`C.I.: ${remito.recibe_cedula}`, M, doc.y);
-      if (remito.firma_fecha) doc.text(`Firmado digitalmente el ${new Date(remito.firma_fecha).toLocaleString('es-UY', { timeZone: 'America/Montevideo' })}`, M, doc.y + 2);
+      if (remito.firma_fecha) doc.text(`Firmado digitalmente el ${new Date(remito.firma_fecha).toLocaleString('es-UY', { hourCycle: 'h23', timeZone: 'America/Montevideo' })}`, M, doc.y + 2);
       else doc.fillColor('#B3811C').text('Pendiente de firma', M, doc.y);
       pie();
       doc.end();

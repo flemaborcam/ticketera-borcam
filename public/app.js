@@ -88,7 +88,7 @@ try {
 
 function uid() { return 'tmp-' + Math.random().toString(36).slice(2, 10); }
 function escapeHtml(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
-function fmtDateTime(iso) { return new Date(iso).toLocaleString('es-UY', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+function fmtDateTime(iso) { return new Date(iso).toLocaleString('es-UY', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'America/Montevideo' }); }
 // Junta todas las direcciones que estuvieron en copia en el ticket para pre-cargar el campo "CC" al
 // responder, sacando siempre la propia casilla de soporte: nunca tiene sentido ponerse en copia a uno
 // mismo, y si quedó guardada en algún mensaje viejo (de antes de filtrarla en el ingreso), no la
@@ -1921,7 +1921,7 @@ function renderServicioTecnicoLista(filtro, mensajeVacio, mostrarSubTabsPago, ag
       else { franjaColor = '#E8622C'; chipPago = `<span class="sv-chip sv-org">${iconoLucide('banknote')}Pendiente de pago</span>`; }
     }
     const f = new Date(s.fecha_hora);
-    const horaTxt = s.todo_el_dia ? 'Todo<small>el día</small>' : `${f.toLocaleTimeString('es-UY', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: TZ })}<small>${f.toLocaleDateString('es-UY', { day: 'numeric', month: 'short', timeZone: TZ }).replace('.', '')}</small>`;
+    const horaTxt = s.todo_el_dia ? 'Todo<small>el día</small>' : `${f.toLocaleTimeString('es-UY', { hour: '2-digit', minute: '2-digit', timeZone: TZ, hourCycle: 'h23' })}<small>${f.toLocaleDateString('es-UY', { day: 'numeric', month: 'short', timeZone: TZ }).replace('.', '')}</small>`;
     const chips = [
       s.contrato_mantenimiento_id ? `<span class="sv-chip sv-blue">${iconoLucide('wrench')}Mantenimiento</span>` : '',
       s.estado === 'realizado' ? `<span class="sv-chip sv-grn">${iconoLucide('circle-check')}Realizado</span>` : s.estado === 'en_curso' ? `<span class="sv-chip sv-pur">${iconoLucide('truck')}En curso</span>` : '',
@@ -1986,7 +1986,7 @@ function eventosServicioTecnicoFiltrados() {
 function claseYLabelServicioTecnico(s, ahora) {
   const esMant = !!s.contrato_mantenimiento_id;
   const nombre = nombreClientePorId(s.cliente_id);
-  const hora = s.todo_el_dia ? '' : ' · ' + new Date(s.fecha_hora).toLocaleTimeString('es-UY', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Montevideo' });
+  const hora = s.todo_el_dia ? '' : ' · ' + new Date(s.fecha_hora).toLocaleTimeString('es-UY', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Montevideo', hourCycle: 'h23' });
   if (esMant) {
     const clase = (s.estado !== 'realizado' && new Date(s.fecha_hora) < ahora) ? 'mant-vencido' : 'mant';
     return { clase, label: `${nombre}${hora}` };
@@ -2001,7 +2001,7 @@ function claseYLabelServicioTecnico(s, ahora) {
 }
 const CAL_COLOR = { b: 'var(--brand)', g: '#1E9E6B', d: '#1a1a1a', o: '#E8622C', m: '#1E9E6B' };
 function horaCalendario(fechaHora, todoDia) {
-  return todoDia ? '' : new Date(fechaHora).toLocaleTimeString('es-UY', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'America/Montevideo' });
+  return todoDia ? '' : new Date(fechaHora).toLocaleTimeString('es-UY', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Montevideo', hourCycle: 'h23' });
 }
 function eventosServicioTecnicoPorFecha() {
   const ahora = new Date();
@@ -2682,7 +2682,7 @@ function renderDetalleServicioTecnicoModal() {
     ['Título', escapeHtml(s.titulo)],
     ...(s.descripcion ? [['Descripción', escapeHtml(s.descripcion)]] : []),
     ['Ticket', s.ticket_numero ? escapeHtml(s.ticket_numero) : '—'],
-    ['Fecha y hora', s.todo_el_dia ? new Date(s.fecha_hora).toLocaleDateString('es-UY', { dateStyle: 'full', timeZone: 'America/Montevideo' }) + ' (todo el día)' : new Date(s.fecha_hora).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo' })],
+    ['Fecha y hora', s.todo_el_dia ? new Date(s.fecha_hora).toLocaleDateString('es-UY', { dateStyle: 'full', timeZone: 'America/Montevideo' }) + ' (todo el día)' : new Date(s.fecha_hora).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' })],
     ['Duración', s.todo_el_dia ? '—' : `${s.duracion_minutos || 60} min`],
     ['Cargado por', s.creado_por ? escapeHtml(s.creado_por) : '—'],
     ['Técnico asignado', s.tecnico_asignado_id ? escapeHtml(nombreUsuarioPorId(s.tecnico_asignado_id)) : '<span style="color:var(--ink-soft);font-weight:400;">Sin asignar</span>'],
@@ -2820,7 +2820,7 @@ function renderReprogramarServicioModal() {
   const horaDefault = d.toTimeString().slice(0, 5);
   return `<div class="modal-backdrop" onclick="if(event.target===this) closeModal()"><div class="modal">
     <h2>🔁 Reprogramar servicio técnico</h2>
-    <p class="sub">${escapeHtml(s.titulo)} — fecha actual: ${s.todo_el_dia ? new Date(s.fecha_hora).toLocaleDateString('es-UY', { timeZone: 'America/Montevideo' }) : new Date(s.fecha_hora).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo' })}</p>
+    <p class="sub">${escapeHtml(s.titulo)} — fecha actual: ${s.todo_el_dia ? new Date(s.fecha_hora).toLocaleDateString('es-UY', { timeZone: 'America/Montevideo' }) : new Date(s.fecha_hora).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' })}</p>
     <div class="field-row">
       <div class="field"><label>Nueva fecha</label><input type="date" id="reprogramar-fecha" value="${fechaDefault}"></div>
       <div class="field"><label>Nueva hora</label><input type="time" id="reprogramar-hora" value="${s.todo_el_dia ? '00:00' : horaDefault}"></div>
@@ -3354,7 +3354,7 @@ function renderServiciosTecnicosDelTicket(t) {
         <div class="tkst-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;border:1px solid var(--line);border-radius:8px;padding:8px 12px;">
           <div style="min-width:0;">
             <div style="font-weight:600;font-size:13.5px;">${escapeHtml(s.titulo)}</div>
-            <div class="u-sub">${s.todo_el_dia ? new Date(s.fecha_hora).toLocaleDateString('es-UY', { dateStyle: 'medium', timeZone: 'America/Montevideo' }) + ' · Todo el día' : new Date(s.fecha_hora).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo' })}</div>
+            <div class="u-sub">${s.todo_el_dia ? new Date(s.fecha_hora).toLocaleDateString('es-UY', { dateStyle: 'medium', timeZone: 'America/Montevideo' }) + ' · Todo el día' : new Date(s.fecha_hora).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' })}</div>
           </div>
           <div class="tkst-btns" style="display:flex;gap:8px;align-items:center;">
             <button type="button" class="btn btn-ghost" onclick="verDetalleServicioTecnicoDesdeTicket('${s.id}')">💲 Costos / presupuesto</button>
@@ -3706,7 +3706,7 @@ function renderCalendarioListaCitas(filtro, mensajeVacio, agrupar) {
     const atrasada = ci.estado !== 'realizada' && ci.estado !== 'cancelada' && dia < hoyStr;
     const diasAtraso = atrasada ? Math.round((new Date(hoyStr) - new Date(dia)) / 86400000) : 0;
     const franja = ci.estado === 'realizada' ? '#1E9E6B' : ci.estado === 'cancelada' ? 'var(--gray)' : atrasada ? 'var(--stamp-red)' : 'var(--brand)';
-    const hora = f.toLocaleTimeString('es-UY', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: TZ });
+    const hora = f.toLocaleTimeString('es-UY', { hour: '2-digit', minute: '2-digit', timeZone: TZ, hourCycle: 'h23' });
     const fecha = f.toLocaleDateString('es-UY', { day: 'numeric', month: 'short', timeZone: TZ }).replace('.', '');
     const chip = ci.estado === 'realizada' ? `<span class="sv-chip sv-grn">${iconoLucide('circle-check')}Realizada</span>`
       : ci.estado === 'cancelada' ? `<span class="sv-chip" style="background:var(--gray-tint);color:var(--ink-soft);">${iconoLucide('circle-x')}Cancelado</span>`
@@ -3823,7 +3823,7 @@ function renderDiaCalendarioModal() {
   let filas = [];
   if (tipo === 'domotica') {
     filas = (cache.citas || []).filter(ci => ci.estado !== 'cancelada' && fechaLocalISO(ci.fecha_hora) === fechaStr).map(ci => ({
-      texto: `${escapeHtml(ci.edificio || ci.nombre_cliente)} · ${new Date(ci.fecha_hora).toLocaleTimeString('es-UY', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Montevideo' })}`,
+      texto: `${escapeHtml(ci.edificio || ci.nombre_cliente)} · ${new Date(ci.fecha_hora).toLocaleTimeString('es-UY', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Montevideo', hourCycle: 'h23' })}`,
       onclick: `abrirDetalleCita('${ci.id}')`
     }));
   } else {
@@ -3894,7 +3894,7 @@ function renderDetalleCitaModal() {
     ['Edificio', escapeHtml(ci.edificio || '—')],
     ['Unidad', escapeHtml(ci.numero_unidad || '—')],
     ['Tiene internet', ci.tiene_internet ? 'Sí' : 'No'],
-    ['Fecha y hora', new Date(ci.fecha_hora).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo' })],
+    ['Fecha y hora', new Date(ci.fecha_hora).toLocaleString('es-UY', { dateStyle: 'full', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' })],
     ['Duración', `${ci.duracion_minutos || 60} min`],
     ['Estado', ci.estado === 'realizada' ? 'Realizada' : ci.estado === 'cancelada' ? 'Cancelada' : 'Confirmada']
   ];
@@ -3909,7 +3909,7 @@ function renderDetalleCitaModal() {
       <div style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:#8a6d00;text-transform:uppercase;letter-spacing:.03em;margin-bottom:2px;">🔒 Notas internas</div>
       <div style="font-size:11.5px;color:#9a8646;margin-bottom:10px;">Solo las ve el equipo — el cliente nunca las ve.</div>
       ${notas.map(n => `<div style="background:#fff;border:1px solid #eee0b0;border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:13px;">
-        <div style="font-size:11px;color:#9a8646;margin-bottom:3px;">${escapeHtml(n.autor || 'Equipo')} · ${new Date(n.fecha).toLocaleString('es-UY', { dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Montevideo' })}</div>
+        <div style="font-size:11px;color:#9a8646;margin-bottom:3px;">${escapeHtml(n.autor || 'Equipo')} · ${new Date(n.fecha).toLocaleString('es-UY', { dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' })}</div>
         ${escapeHtml(n.texto)}</div>`).join('')}
       <div style="display:flex;flex-direction:column;gap:6px;margin-top:4px;">
         <textarea id="nueva-nota-cita" placeholder="Agregar una nota nueva..." style="width:100%;border:1px solid #e3d9a8;border-radius:8px;padding:8px 10px;font-family:inherit;font-size:13px;resize:vertical;min-height:52px;box-sizing:border-box;"></textarea>
@@ -5951,7 +5951,7 @@ function renderHistorialServiciosTecnicosCliente(servicios) {
       <div class="user-row" style="border:1px solid var(--line);cursor:pointer;" onclick="verDetalleServicioTecnicoDesdeTicket('${s.id}')">
         <div class="avatar">${s.estado === 'realizado' ? '✅' : s.estado === 'en_curso' ? '🚗' : '🕒'}</div>
         <div style="flex:1;"><div class="u-name">${escapeHtml(s.titulo)}</div>
-          <div class="u-sub">${s.todo_el_dia ? new Date(s.fecha_hora).toLocaleDateString('es-UY', { timeZone: 'America/Montevideo' }) : new Date(s.fecha_hora).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo' })}${s.comprobante_numero ? ' · Comprobante ' + escapeHtml(s.comprobante_numero) : ''}</div></div>
+          <div class="u-sub">${s.todo_el_dia ? new Date(s.fecha_hora).toLocaleDateString('es-UY', { timeZone: 'America/Montevideo' }) : new Date(s.fecha_hora).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Montevideo', hourCycle: 'h23' })}${s.comprobante_numero ? ' · Comprobante ' + escapeHtml(s.comprobante_numero) : ''}</div></div>
         <span class="stamp stamp-${s.estado === 'realizado' ? 'resuelto' : s.estado === 'en_curso' ? 'en-progreso' : 'abierto'}">${s.estado === 'realizado' ? 'Realizado' : s.estado === 'en_curso' ? 'En curso' : 'Pendiente'}</span>
       </div>`).join('')}</div>`;
 }
@@ -7161,7 +7161,7 @@ function renderTagsHistorialTabla() {
   if (!entregados.length) return `<div class="empty-state">Ningún tag entregado coincide con el filtro.</div>`;
   const filas = entregados.map(p => `<tr>
     <td>${escapeHtml(p.nombre_cliente)}</td><td>${escapeHtml(p.edificio || '')}</td><td>${escapeHtml(p.tipo_tags || '')}</td><td>${p.cantidad_tags}</td>
-    <td>${escapeHtml(p.tag_num || '')}</td><td>${p.fecha_entrega ? new Date(p.fecha_entrega).toLocaleString('es-AR') : ''}</td>
+    <td>${escapeHtml(p.tag_num || '')}</td><td>${p.fecha_entrega ? new Date(p.fecha_entrega).toLocaleString('es-UY', { hourCycle: 'h23', timeZone: 'America/Montevideo' }) : ''}</td>
     <td><button class="btn btn-sm btn-ghost" onclick="revertirEntregaTags(${p.id})" title="Vuelve el pedido a Pendiente, por si se marcó entregado por error">↩️ Revertir</button></td>
   </tr>`).join('');
   return `<div class="card"><div class="table-scroll"><table class="reportes-table">
@@ -7795,7 +7795,7 @@ function renderConfiguracion() {
           <div class="field"><label>Correo de destino</label><input name="respaldoCorreoDestino" type="email" value="${escapeHtml(c.respaldoCorreoDestino || '')}" placeholder="tu-correo-personal@gmail.com"></div>
           <div class="field"><label>Cada cuántos días</label><input type="number" name="respaldoFrecuenciaDias" min="1" value="${c.respaldoFrecuenciaDias || 7}"></div>
         </div>
-        ${c.respaldoUltimo ? `<div class="hint-text" style="margin-top:-6px;">Último respaldo enviado: ${new Date(c.respaldoUltimo).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short' })}</div>` : ''}
+        ${c.respaldoUltimo ? `<div class="hint-text" style="margin-top:-6px;">Último respaldo enviado: ${new Date(c.respaldoUltimo).toLocaleString('es-UY', { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23', timeZone: 'America/Montevideo' })}</div>` : ''}
 
         ${currentUser().es_superadmin ? `
         <div style="margin-top:14px;padding-top:14px;border-top:1px dashed var(--line-strong);display:flex;flex-direction:column;gap:8px;">
@@ -8193,7 +8193,7 @@ function renderRemitoVerModal() {
   return `<div class="modal-backdrop" onclick="if(event.target===this) closeModal()"><div class="modal ob-modal"><h2><span class="ob-mono">${rmCodigo(r.numero)}</span> ${obChipRemito(r.estado)}</h2>
     <p class="sub">${obFecha(r.fecha)} · ${escapeHtml(d.obra.nombre)}</p>
     <table class="rm-tabla"><tr><th>Material</th><th style="text-align:right">Cantidad</th></tr>${r.items.map(i => `<tr><td>${escapeHtml(i.material)}</td><td style="text-align:right">${String(i.cantidad).replace('.', ',')} ${escapeHtml(i.unidad)}</td></tr>`).join('')}</table>
-    ${r.estado === 'firmado' ? `<div class="ob-notas">Recibió <b>${escapeHtml(r.recibe_nombre)}</b> · C.I. ${escapeHtml(r.recibe_cedula)}<br>Firmado el ${new Date(r.firma_fecha).toLocaleString('es-UY')}<br>${r.enviado_ok ? 'Enviado a ' + escapeHtml(r.enviar_a) + ' el ' + new Date(r.enviado_fecha).toLocaleString('es-UY') : 'No se envió por correo' + (r.enviar_a ? ' (el último intento a ' + escapeHtml(r.enviar_a) + ' falló)' : '')}</div>` : ''}
+    ${r.estado === 'firmado' ? `<div class="ob-notas">Recibió <b>${escapeHtml(r.recibe_nombre)}</b> · C.I. ${escapeHtml(r.recibe_cedula)}<br>Firmado el ${new Date(r.firma_fecha).toLocaleString('es-UY', { hourCycle: 'h23', timeZone: 'America/Montevideo' })}<br>${r.enviado_ok ? 'Enviado a ' + escapeHtml(r.enviar_a) + ' el ' + new Date(r.enviado_fecha).toLocaleString('es-UY', { hourCycle: 'h23', timeZone: 'America/Montevideo' }) : 'No se envió por correo' + (r.enviar_a ? ' (el último intento a ' + escapeHtml(r.enviar_a) + ' falló)' : '')}</div>` : ''}
     ${r.estado === 'anulado' ? `<div class="ob-notas">Anulado: ${escapeHtml(r.anulado_motivo || '')}</div>` : ''}
     ${a === 'reenviar' ? `<div class="field"><label>Enviar a</label><input id="rm-re-correo" type="email" value="${escapeHtml(r.enviar_a || d.obra.cliente_correo || '')}"></div><div class="modal-actions"><button class="btn btn-ghost" onclick="rmAccion(null)">Cancelar</button><button class="btn btn-primary" onclick="rmReenviar('${r.id}')">Enviar PDF</button></div>`
     : a === 'anular' ? `<div class="field"><label>Motivo de la anulación</label><input id="rm-motivo" maxlength="300" placeholder="Ej: error de carga"></div><div class="modal-actions"><button class="btn btn-ghost" onclick="rmAccion(null)">Cancelar</button><button class="btn btn-primary" style="background:var(--stamp-red)" onclick="rmAnular('${r.id}')">Anular remito</button></div>`
