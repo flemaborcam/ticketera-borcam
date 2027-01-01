@@ -5674,11 +5674,21 @@ app.post('/api/portal/tickets', requireClientePortalOApiKey, async (req, res) =>
   const cliente = (await pool.query('select * from clientes where id=$1', [edificioId])).rows[0];
   if (!cliente) return bad(res, 'No encontrado', 404);
   const { nombre: remitenteNombre, email: remitenteEmail } = remitenteDeTicketPortal(req, cliente);
+  // Categoría, subcategoría y prioridad: solo si el pedido viene por API key (integración externa, como
+  // EspacioComún) y el valor existe en las listas del sistema. Si no viene o no es válido, queda "Otro" / "Media"
+  // como siempre. El portal web de clientes (sesión) no cambia.
+  let categoria = 'Otro', subcategoria = null, prioridad = 'Media';
+  if (req.clienteIdExterno) {
+    const b = req.body || {};
+    if (CATEGORIAS.includes(b.categoria)) categoria = b.categoria;
+    if (PRIORIDADES.includes(b.prioridad)) prioridad = b.prioridad;
+    if (categoria === 'Soporte Técnico' && (await getSubcategoriasSoporte()).includes(b.subcategoria)) subcategoria = b.subcategoria;
+  }
   const numero = await nextTicketNumero();
   const r = await pool.query(
-    `insert into tickets (numero, asunto, categoria, prioridad, estado, remitente_nombre, remitente_email, cliente_id, necesita_atencion)
-     values ($1,$2,'Otro','Media','Abierto',$3,$4,$5,true) returning id`,
-    [numero, asunto, remitenteNombre, remitenteEmail, cliente.id]
+    `insert into tickets (numero, asunto, categoria, subcategoria, prioridad, estado, remitente_nombre, remitente_email, cliente_id, necesita_atencion)
+     values ($1,$2,$3,$4,$5,'Abierto',$6,$7,$8,true) returning id`,
+    [numero, asunto, categoria, subcategoria, prioridad, remitenteNombre, remitenteEmail, cliente.id]
   );
   const ticketId = r.rows[0].id;
   const adjuntosProcesados = await procesarAdjuntosBase64(ticketId, req.body.adjuntos);
