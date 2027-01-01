@@ -1312,6 +1312,7 @@ app.get('/api/tickets', requireStaff, async (req, res) => {
     `select t.*, (select string_agg(m.cuerpo, ' ') from mensajes m where m.ticket_id = t.id) as mensajes_texto,
      (select m2.tipo from mensajes m2 where m2.ticket_id = t.id and m2.tipo <> 'nota' order by m2.fecha desc limit 1) as ultimo_msg_tipo,
      (select m2.fecha from mensajes m2 where m2.ticket_id = t.id and m2.tipo <> 'nota' order by m2.fecha desc limit 1) as ultimo_msg_fecha,
+     exists (select 1 from mensajes m3 where m3.ticket_id = t.id and m3.tipo = 'saliente' and coalesce(m3.automatico, false) = false) as hay_respuesta_equipo,
      (select count(*) filter (where r.estado = 'pendiente') from reservas_calendario r where r.ticket_id = t.id) as reservas_pendientes,
      (select count(*) from reservas_calendario r where r.ticket_id = t.id) as reservas_total
      from tickets t order by t.actualizado desc`
