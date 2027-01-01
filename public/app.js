@@ -387,7 +387,7 @@ function fechaLocal(iso) {
 }
 function hoyStr() { return fechaLocal(new Date().toISOString()); }
 
-const SLA_HORAS = { Alta: 24, Media: 48, Baja: 72 };
+const SLA_HORAS = { Urgente: 8, Alta: 24, Media: 48, Baja: 72 };
 const SLA_HORA_INICIO = 9, SLA_HORA_FIN = 18; // horario laboral: lunes a viernes de 9 a 18hs
 function horasHabilesEntre(inicio, fin) {
   if (!(fin > inicio)) return 0;
